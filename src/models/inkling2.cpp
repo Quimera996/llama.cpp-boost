@@ -211,6 +211,40 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+bool llama_model_inkling2::can_merge_weights(const std::vector<ggml_tensor *> & parts, ggml_type type) const {
+    const ggml_tensor * first = parts[0];
+    if (split_mode() == LLAMA_SPLIT_MODE_TENSOR || !first || !first->buffer || !first->data) {
+        return false;
+    }
+    // the default buffer type of a device: the extra CPU types may store the weights in another layout
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(first->buffer);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    if (!dev || buft != ggml_backend_dev_buffer_type(dev)) {
+        return false;
+    }
+    for (const ggml_tensor * w : parts) {
+        // build_lora_mm looks scales, rotations and precisions up by weight
+        if (!w || w->type != type || w->ne[0] != first->ne[0] || !ggml_is_contiguous(w) || w->view_src || w->buffer != first->buffer ||
+                w_scales.get(w) || w_scales.get_input(w) || hdmd.rot.count(w) ||
+                prec_policy.prec_acc.count(w) || prec_policy.prec_src1.count(w)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ggml_tensor * llama_model_inkling2::merge_weights(ggml_context * ctx, const ggml_tensor * first, int64_t n_rows, int64_t n_batch, const char * name, int il) {
+    ggml_tensor * t = ggml_new_tensor_3d(ctx, first->type, first->ne[0], n_rows, n_batch);
+    ggml_format_name(t, "blk.%d.%s.merged", il, name);
+    if (ggml_backend_tensor_alloc(first->buffer, t, first->data) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error(format("failed to initialize tensor %s", t->name));
+    }
+    return t;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -342,10 +376,38 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     ggml_tensor * gate = ggml_concat(ctx0, cur_norm, message_norm, 0);
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+    // LoRA adapters are looked up by weight
+    if (ctrl == LOOP_CTRL_FFN && loop.ctrl_fg_ffn && n_tokens == 1 && loras->empty()) {
+        ggml_tensor * fg = ggml_mul_mat(ctx0, loop.ctrl_fg_ffn, gate); // [2*n_embd, 1]
+        return control_update(cur, message,
+                ggml_view_2d(ctx0, fg, n_embd, 1, fg->nb[1], 0),
+                ggml_view_2d(ctx0, fg, n_embd, 1, fg->nb[1], n_embd*fg->nb[0]));
+    }
 
+    return control_update(cur, message, build_lora_mm(loop.ctrl_forget[ctrl], gate), build_lora_mm(loop.ctrl_gain[ctrl], gate));
+}
+
+ggml_tensor * llama_model_inkling2::graph::control_update(ggml_tensor * cur, ggml_tensor * message, ggml_tensor * forget, ggml_tensor * gain) {
+    forget = ggml_tanh(ctx0, forget);
+    gain   = ggml_tanh(ctx0, gain);
+
+    // backends fuse this chain by the order of its ops
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+}
+
+// control() for q, k and v at once, with the merged weights: row j of the result is the input of control j
+ggml_tensor * llama_model_inkling2::graph::control_qkv(ggml_tensor * cur, ggml_tensor * message, ggml_tensor * message_norm,
+        const loop_layer & loop) {
+    ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), message_norm, 0);
+
+    // matrix j of the merged weights times row j
+    gate = ggml_mul_mat(ctx0, loop.ctrl_down_qkv, ggml_reshape_3d(ctx0, gate, 2*n_embd, 1, 3)); // [rank, 1, 3]
+    ggml_tensor * fg = ggml_mul_mat(ctx0, loop.ctrl_fg_qkv, gate);                              // [2*n_embd, 1, 3]
+    fg = ggml_reshape_2d(ctx0, fg, 2*n_embd, 3);
+
+    return control_update(cur, message,
+            ggml_view_2d(ctx0, fg, n_embd, 3, fg->nb[1], 0),
+            ggml_view_2d(ctx0, fg, n_embd, 3, fg->nb[1], n_embd*fg->nb[0]));
 }
 
 bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
@@ -520,11 +582,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     ggml_tensor * inpSA = cur;
 
+    // one token: the q, k and v controls as one batch; LoRA adapters are looked up by weight
+    const bool merged_ctrl = messages && n_tokens == 1 && loop->ctrl_down_qkv && loop->ctrl_fg_qkv && loras->empty();
+
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
+    ggml_tensor * inputs_qkv = nullptr; // merged_ctrl: the Q, K and V inputs as the rows of [n_embd, 3]
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query, il);
-        if (is_swa) {
+        if (merged_ctrl && !is_swa) {
+            inputs_qkv = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, mixed)), n_embd, 3);
+        } else if (is_swa) {
             // one query, already contiguous
             inputs[0] = inputs[1] = inputs[2] = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
         } else {
@@ -534,7 +602,24 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
     }
 
-    if (messages) {
+    if (merged_ctrl) {
+        if (!inputs_qkv) {
+            inputs_qkv = ggml_repeat_4d(ctx0, inputs[0], n_embd, 3, 1, 1);
+        }
+        // the q, k and v messages are adjacent rows
+        static_assert(LOOP_CTRL_K == LOOP_CTRL_Q + 1 && LOOP_CTRL_V == LOOP_CTRL_Q + 2, "the q, k and v controls must be adjacent");
+        auto messages_qkv = [&](ggml_tensor * t) {
+            return ggml_view_2d(ctx0, t, n_embd, 3, t->nb[1], LOOP_CTRL_Q*t->nb[1]);
+        };
+        inputs_qkv = control_qkv(inputs_qkv, messages_qkv(messages_rows), messages_qkv(messages_norm), *loop);
+        if (is_swa) {
+            // one norm weight for the three rows
+            inputs_qkv = build_norm(inputs_qkv, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        }
+        for (int j = 0; j < 3; ++j) {
+            inputs[j] = ggml_view_2d(ctx0, inputs_qkv, n_embd, 1, inputs_qkv->nb[1], j*inputs_qkv->nb[1]);
+        }
+    } else if (messages) {
         // the messages make the Q, K and V inputs of a SWA layer differ
         ggml_tensor * inputs_norm[3] = {};
         for (int j = 0; j < 3; ++j) {
@@ -544,17 +629,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         for (int j = 0; j < 3; ++j) {
             inputs[j] = control(inputs[j], inputs_norm[j], message(messages_rows, LOOP_CTRL_Q + j), message(messages_norm, LOOP_CTRL_Q + j),
                     *loop, LOOP_CTRL_Q + j);
-        }
-    }
-
-    if (is_swa && messages) {
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = build_norm(inputs[j], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+            if (is_swa) {
+                inputs[j] = build_norm(inputs[j], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+            }
         }
     } else if (is_swa) {
         inputs[0] = build_norm(inputs[0], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         inputs[1] = inputs[2] = inputs[0];
-    } else {
+    }
+
+    // SWA layers are normalized above
+    if (!is_swa) {
         inputs[0] = build_norm(inputs[0], layer.attn_q_inp_norm, nullptr, LLM_NORM_RMS, il);
         inputs[1] = build_norm(inputs[1], layer.attn_k_inp_norm, nullptr, LLM_NORM_RMS, il);
         inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);

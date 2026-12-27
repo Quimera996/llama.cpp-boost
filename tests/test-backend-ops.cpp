@@ -5342,6 +5342,69 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+// the merged loop controls of one token of Inkling 2 as control_qkv() and control_update() build them: the q, k and v controls as
+// one batch over the merged weights, with the forget and gain logits of a control in one row
+struct test_loop_ctrl_merged : public test_case {
+    const int64_t n, r;
+    const int64_t n_ctrl; // 3: q, k and v, 1: ffn
+    const bool    norm;   // the weighted norm after the controls (SWA layers)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LOOP_CTRL_MERGED";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n, r, n_ctrl, norm);
+    }
+
+    test_loop_ctrl_merged(int64_t n = 2304, int64_t r = 64, int64_t n_ctrl = 3, bool norm = false)
+        : n(n), r(r), n_ctrl(n_ctrl), norm(norm) {}
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_ctrl);
+        ggml_tensor * msg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 4);
+        ggml_tensor * wd  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n, r, n_ctrl);
+        ggml_tensor * wfg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, r, 2*n, n_ctrl);
+        ggml_set_name(cur, "cur");
+        ggml_set_name(msg, "msg");
+        ggml_set_name(wd,  "wd");
+        ggml_set_name(wfg, "wfg");
+
+        ggml_tensor * msg_norm = ggml_rms_norm(ctx, msg, 1e-6f);
+        ggml_tensor * m  = ggml_view_2d(ctx, msg,      n, n_ctrl, msg->nb[1],      0);
+        ggml_tensor * mn = ggml_view_2d(ctx, msg_norm, n, n_ctrl, msg_norm->nb[1], 0);
+
+        ggml_tensor * gate = ggml_concat(ctx, ggml_rms_norm(ctx, cur, 1e-6f), mn, 0);
+        gate = ggml_mul_mat(ctx, wd, ggml_reshape_3d(ctx, gate, 2*n, 1, n_ctrl));
+        ggml_tensor * fg = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, wfg, gate), 2*n, n_ctrl);
+
+        ggml_tensor * forget = ggml_tanh(ctx, ggml_view_2d(ctx, fg, n, n_ctrl, fg->nb[1], 0));
+        ggml_tensor * gain   = ggml_tanh(ctx, ggml_view_2d(ctx, fg, n, n_ctrl, fg->nb[1], n*fg->nb[0]));
+
+        ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, m));
+        if (norm) {
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            ggml_set_name(w, "w");
+            out = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), w);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -0.5f, 0.5f);
+        }
+    }
+};
+
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
@@ -13513,6 +13576,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
+    for (int64_t n : { 128, 2304 }) {
+        test_cases.emplace_back(new test_loop_ctrl_merged(n, n == 128 ? 8 : 64, 3, false));
+        test_cases.emplace_back(new test_loop_ctrl_merged(n, n == 128 ? 8 : 64, 3, true));
+        test_cases.emplace_back(new test_loop_ctrl_merged(n, n == 128 ? 8 : 64, 1, false));
+    }
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));

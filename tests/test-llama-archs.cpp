@@ -339,7 +339,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd  = 128;
         n_head  = 4;
         n_ff    = 24;
-        n_layer = looped ? 4 : 3; // looped: prelude, two visits of the core, coda
+        n_layer = looped || arch == LLM_ARCH_INKLING2_LOOP ? 4 : 3; // looped: prelude, two visits of the core, coda
     }
 
     uint32_t n_head_kv = n_head;
@@ -792,9 +792,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,   0.1f);
         ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(2));
         if (loop) {
-            // prelude 0, core 1, coda 2; the loader adds slot 3 for the second pass over the core
+            // prelude 0, core 1 (full attention) and 2 (SWA), coda 3; the loader adds slots 4 and 5 for the second pass over the core
             ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
-            ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_END,       uint32_t(3));
             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
             ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
@@ -1213,6 +1213,96 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+static bool is_gpu(ggml_backend_dev_t dev) {
+    const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+    return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
+// token by token generation
+static std::vector<float> get_logits_single_token(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_memory_clear(llama_get_memory(lctx), true);
+
+    common_batch batch(lctx);
+    std::vector<float> logits;
+    logits.reserve(tokens.size()*n_vocab);
+    for (uint32_t pos = 0; pos < tokens.size(); pos++) {
+        batch.clear();
+        batch.add(tokens[pos], pos, 0, true);
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        const float * logits_ith = llama_get_logits_ith(lctx, 0);
+        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+    }
+
+    return logits;
+}
+
+// the logits must match a decode of the whole batch
+static double check_single_token_decode(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    return nmse(logits_ref, get_logits_single_token(model, lctx, tokens));
+}
+
+struct decode_trace {
+    std::vector<std::string> merged; // the merged weights that the matmuls read, see llama_model_inkling2_loop::post_load_data
+};
+
+// the merged weights that the decode of one batch reads
+static decode_trace trace_decode(llama_model * model, const std::vector<llama_token> & tokens) {
+    decode_trace trace;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx             = 0;
+    ctx_params.n_threads         = 4;
+    ctx_params.n_threads_batch   = 4;
+    ctx_params.n_ubatch          = 64;
+    ctx_params.cb_eval_user_data = &trace;
+    ctx_params.cb_eval           = [](ggml_tensor * t, bool ask, void * user_data) {
+        decode_trace & trace = *(decode_trace *) user_data;
+        if (ask) {
+            const std::string suffix = ".merged";
+            const std::string weight = t->op == GGML_OP_MUL_MAT ? ggml_get_name(t->src[0]) : "";
+            if (weight.size() > suffix.size() && weight.compare(weight.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                trace.merged.push_back(weight);
+            }
+        }
+        return false;
+    };
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    common_batch batch(lctx.get());
+    for (size_t pos = 0; pos < tokens.size(); pos++) {
+        batch.add(tokens[pos], pos, 0, true);
+    }
+    trace = {};
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+    return trace;
+}
+
+// the inkling2_loop loader merges the loop controls (4 per core layer) unless LLAMA_MERGED_CTRL_DISABLE is set
+// returns -1 if the build may keep them separate on these devices
+static int expected_merged_ctrl(const std::vector<ggml_backend_dev_t> & devs, const int n_ctrl) {
+    const char * disable = getenv("LLAMA_MERGED_CTRL_DISABLE");
+    if (disable && atoi(disable) != 0) {
+        return 0;
+    }
+    const bool gpu = std::any_of(devs.begin(), devs.end(), is_gpu);
+    // KleidiAI stores F32 weights in its own layout, which can not be merged
+    return !gpu && strstr(llama_print_system_info(), "KLEIDIAI") != nullptr ? -1 : n_ctrl;
+}
+
+// what the log callback of test_backends collects for the checks of the Inkling 2 graph, from the last load
+struct inkling2_log {
+    int  n_merged_ctrl   = -1;    // see llama_model_inkling2_loop::post_load_data
+};
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1435,7 +1525,7 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
 }
 
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
-    struct user_data_t {
+    struct user_data_t : inkling2_log {
         struct {
             ggml_log_callback callback;
             void * user_data;
@@ -1450,7 +1540,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     user_data_t ud(verbosity);
 
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
-        const user_data_t * ud = (const user_data_t *) user_data;
+        user_data_t * ud = (user_data_t *) user_data;
+        sscanf(text, "post_load_data: merged %d loop controls", &ud->n_merged_ctrl);
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -1591,7 +1682,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 std::string status_nmse      = "\033[1;33mSKIP\033[0m";
                 std::string status_roundtrip = "\033[1;33mSKIP\033[0m";
                 std::string status_mixed     = "\033[1;33mSKIP\033[0m";
-                char nmse_str[12] = {0};
+                char nmse_str[32] = {0};
                 char mixed_str[12] = {0};
 
                 bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
@@ -1611,6 +1702,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
+                        ud.n_merged_ctrl = -1;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
@@ -1655,6 +1747,61 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     test_ok = false;
                                     status_mixed = "\033[1;31mFAIL\033[0m";
                                 }
+                            }
+                        }
+
+                        // the looped layers take other matmuls for a single token (merged loop controls)
+                        if (arch == LLM_ARCH_INKLING2_LOOP || looped) {
+                            // split: the q, k and v controls of block 1 are separate
+                            auto check = [&](llama_model * model, llama_context * lctx, const int n_expected, const char * name, const bool split = false) {
+                                const int    n_merged    = ud.n_merged_ctrl;
+                                const double nmse_single = check_single_token_decode(model, lctx, tokens, logits_dev);
+                                const bool   count_ok    = n_expected < 0 || n_merged == n_expected;
+                                if (count_ok && nmse_single <= 1e-4) {
+                                    if (n_expected < 0) {
+                                        return;
+                                    }
+                                    // the graph must read what the loader merged. One looped visit of a layer: two matmuls for q, k and v
+                                    // (3 controls), one for ffn (1 control)
+                                    const std::vector<std::string> merged = trace_decode(model, { tokens[0] }).merged;
+                                    const int n_ffn    = n_expected == 0 ? 0 : looped ? 1 : 2;
+                                    const int n_matmul = (n_expected - n_ffn)/3*2 + n_ffn;
+                                    const bool split_ok = !split || std::none_of(merged.begin(), merged.end(),
+                                            [](const std::string & weight) { return weight.rfind("blk.1.loop_qkv_", 0) == 0; });
+                                    if ((int) merged.size() == n_matmul && split_ok) {
+                                        return;
+                                    }
+                                    if (test_ok) {
+                                        status_nmse = "\033[1;31mFAIL\033[0m (" + std::string(name) + " graph)";
+                                        snprintf(nmse_str, sizeof(nmse_str), "(%d != %d)", (int) merged.size(), n_matmul);
+                                    }
+                                    test_ok = false;
+                                    return;
+                                }
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (" + std::string(name) + ")";
+                                    if (count_ok) {
+                                        snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_single);
+                                    } else {
+                                        snprintf(nmse_str, sizeof(nmse_str), "(%d != %d)", n_merged, n_expected);
+                                    }
+                                }
+                                test_ok = false;
+                            };
+
+                            // 4 controls per core layer: two core layers, one in the earlier layout
+                            const int n_expected = expected_merged_ctrl(dc.devs, looped ? 4 : 8);
+                            check(model_and_ctx_dev.first.get(), lctx_dev, n_expected, "single");
+
+                            // one weight in another buffer: the q, k and v controls of that layer stay separate
+                            if (dc.devs.size() == 1 && is_gpu(dc.devs[0]) && !dc.host_experts) {
+                                const llama_model_tensor_buft_override split_ctrl_overrides[] = {
+                                    { looped ? "blk\\.1\\.loop_k_gain" : "blk\\.1\\.loop_k_ctrl_gain", ggml_backend_cpu_buffer_type() },
+                                    { nullptr, nullptr },
+                                };
+                                ud.n_merged_ctrl = -1;
+                                auto model_and_ctx_split = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, split_ctrl_overrides);
+                                check(model_and_ctx_split.first.get(), model_and_ctx_split.second.get(), std::max(0, n_expected - 3), "fallback", true);
                             }
                         }
 

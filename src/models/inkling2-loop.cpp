@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <cstdlib>
+#include <vector>
+
 int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
 }
@@ -111,10 +114,14 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
         if (!legacy) {
             l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
         }
+        // tensors are allocated in the order they are created: the down weights of q, k, v and ffn, then the forget and gain
+        // weights of each, so that post_load_data can merge them in place
         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
             l.ctrl_down[c]   = create_tensor(tn(legacy ? legacy_down[c]   : down[c],   "weight", il), {2*n_embd, rank}, 0);
-            l.ctrl_gain[c]   = create_tensor(tn(legacy ? legacy_gain[c]   : gain[c],   "weight", il), {rank, n_embd}, 0);
+        }
+        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
             l.ctrl_forget[c] = create_tensor(tn(legacy ? legacy_forget[c] : forget[c], "weight", il), {rank, n_embd}, 0);
+            l.ctrl_gain[c]   = create_tensor(tn(legacy ? legacy_gain[c]   : gain[c],   "weight", il), {rank, n_embd}, 0);
         }
     }
 }
@@ -124,6 +131,71 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
         layers[il] = layers[layer_phys(il)];
     }
+}
+
+// Merged loop controls: one matmul for the q, k and v down projections and one for all their forget and gain logits, instead
+// of three and six, and one instead of two for the ffn control. Every output row keeps its own dot product.
+// The approach (stacked control weights, the q/k/v controls as one batch) comes from TernaryNet's llama.cpp fork (MIT). Here
+// the loaded weights are not moved or copied: load_arch_tensors creates them in stack order, and where they ended up
+// adjacent in one buffer a merged tensor is laid over them. Anything else keeps its separate matmuls.
+// LLAMA_MERGED_CTRL_DISABLE=1 at load: none are merged
+void llama_model_inkling2_loop::post_load_data() {
+    const int n_ctrl = (int) loop_layers.size()*LOOP_CTRL_COUNT;
+
+    const char * disable = getenv("LLAMA_MERGED_CTRL_DISABLE");
+    if (disable && atoi(disable) != 0) {
+        LLAMA_LOG_INFO("%s: merged 0 loop controls, kept %d separate (LLAMA_MERGED_CTRL_DISABLE)\n", __func__, n_ctrl);
+        return;
+    }
+
+    ggml_init_params ctx_params = {
+        /*.mem_size   =*/ 3*loop_layers.size()*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_ctrl_merged.reset(ggml_init(ctx_params));
+    if (!ctx_ctrl_merged) {
+        throw std::runtime_error("failed to create the context for the merged loop controls");
+    }
+
+    // F32 only (the type the loop weights are converted to): CUDA runs a batch of F16 or BF16 matrices this tall off its mat-vec kernels
+    auto mergeable = [&](const std::vector<ggml_tensor *> & parts) {
+        if (!can_merge_weights(parts, GGML_TYPE_F32)) {
+            return false;
+        }
+        const char * data = (const char *) parts[0]->data;
+        for (const ggml_tensor * w : parts) {
+            if (w->data != data) {
+                return false;
+            }
+            data += ggml_nbytes(w);
+        }
+        return true;
+    };
+    auto merge = [&](const ggml_tensor * first, int64_t n_rows, int64_t n_batch, const char * name, uint32_t il) {
+        return merge_weights(ctx_ctrl_merged.get(), first, n_rows, n_batch, name, il);
+    };
+
+    int n_merged = 0;
+    for (uint32_t il = core_start; il < core_end; ++il) {
+        auto & l = loop_layers[il - core_start];
+        const auto & d = l.ctrl_down;
+        const auto & f = l.ctrl_forget;
+        const auto & g = l.ctrl_gain;
+
+        if (mergeable({ d[LOOP_CTRL_Q], d[LOOP_CTRL_K], d[LOOP_CTRL_V] }) &&
+            mergeable({ f[LOOP_CTRL_Q], g[LOOP_CTRL_Q], f[LOOP_CTRL_K], g[LOOP_CTRL_K], f[LOOP_CTRL_V], g[LOOP_CTRL_V] })) {
+            l.ctrl_down_qkv = merge(d[LOOP_CTRL_Q], gate_rank, 3, "loop_qkv_ctrl_down", il);
+            l.ctrl_fg_qkv   = merge(f[LOOP_CTRL_Q], 2*(int64_t) hparams.n_embd, 3, "loop_qkv_ctrl_forget_gain", il);
+            n_merged += 3;
+        }
+        if (mergeable({ f[LOOP_CTRL_FFN], g[LOOP_CTRL_FFN] })) {
+            l.ctrl_fg_ffn = merge(f[LOOP_CTRL_FFN], 2*(int64_t) hparams.n_embd, 1, "loop_ffn_ctrl_forget_gain", il);
+            n_merged += 1;
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: merged %d loop controls, kept %d separate\n", __func__, n_merged, n_ctrl - n_merged);
 }
 
 // legacy layout: the message queries of core layer i are rows [res[2i], kv[2i], kv[2i+1], res[2i+1]] (q, k, v, ffn)

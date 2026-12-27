@@ -2283,6 +2283,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
 
+    post_load_data();
+
     return true;
 }
 

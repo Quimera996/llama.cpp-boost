@@ -1104,6 +1104,9 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // optional, runs once the tensors have their data (not in the memory-fit pass, which allocates none)
+    virtual void post_load_data() {}
+
 protected:
     llama_model_params params;
 

@@ -264,6 +264,16 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# -o above only writes the models: these run the checks of the Inkling 2 graph, with a fixed seed
+foreach(arch inkling2 inkling2_loop)
+    llama_test(
+        test-llama-archs
+        NAME test-llama-archs-${arch}
+        LABEL "main behavior backend"
+        ARGS -a ${arch} -s 1
+    )
+endforeach()
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")

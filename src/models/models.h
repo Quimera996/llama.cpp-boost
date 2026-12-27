@@ -4,6 +4,8 @@
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 
+#include "ggml-cpp.h"
+
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
@@ -2724,6 +2726,12 @@ struct llama_model_inkling2 : public llama_model_base {
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
 
+    // whether a merged tensor may read these weights: one type and one buffer, stored as is, and nothing that build_lora_mm
+    // looks up by weight. Does not check that they are adjacent
+    bool can_merge_weights(const std::vector<ggml_tensor *> & parts, ggml_type type) const;
+    // a tensor without memory of its own over adjacent weights, the first one at first
+    static ggml_tensor * merge_weights(ggml_context * ctx, const ggml_tensor * first, int64_t n_rows, int64_t n_batch, const char * name, int il);
+
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
 
@@ -2732,6 +2740,12 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
+
+        // the same weights as merged tensors, for single-token batches (inkling2_loop::post_load_data), nullptr if not merged:
+        // they span the loaded weights, which are adjacent in memory, and own no memory
+        ggml_tensor * ctrl_down_qkv = nullptr; // [2*n_embd, rank, 3]: q, k, v
+        ggml_tensor * ctrl_fg_qkv   = nullptr; // [rank, 2*n_embd, 3]: the forget rows, then the gain rows of q, k, v
+        ggml_tensor * ctrl_fg_ffn   = nullptr; // [rank, 2*n_embd]:    the forget rows, then the gain rows
     };
 
     struct graph : public llm_graph_context {
@@ -2749,6 +2763,10 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * cur_norm, ggml_tensor * message, ggml_tensor * message_norm,
                 const loop_layer & loop, int ctrl);
+        // the q, k and v controls of one token as one batch: cur and message [n_embd, 3], message_norm RMS-normalized
+        ggml_tensor * control_qkv(ggml_tensor * cur, ggml_tensor * message, ggml_tensor * message_norm, const loop_layer & loop);
+        // (1 - tanh(forget))*cur + tanh(gain)*message, from the forget and gain logits
+        ggml_tensor * control_update(ggml_tensor * cur, ggml_tensor * message, ggml_tensor * forget, ggml_tensor * gain);
 
     protected:
         // the helpers alone, a derived graph builds its own body
@@ -2803,6 +2821,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void post_load_data() override;
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
@@ -2818,6 +2837,9 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;
+
+    // the merged loop control tensors
+    ggml_context_ptr ctx_ctrl_merged;
 
     // legacy layout: the message queries of all core layers, {n_embd, 2*(core_end - core_start)} each
     ggml_tensor * legacy_res_query    = nullptr;
