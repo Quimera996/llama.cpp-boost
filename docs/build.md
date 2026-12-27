@@ -363,6 +363,7 @@ The same style of switch exists for steps on the host:
 | `LLAMA_TOP_K_PRESELECT_DISABLE` | selecting the top-k candidates from the raw scores before the sampler chain. It is only used when the top-k sampler is the first active one, k is at most 128 and the result cannot differ: with equal scores at the border, penalties, logit bias, a forced end of thinking, a word that the grammar rejects, or `n_probs`, the chain gets the full list |
 | `LLAMA_SERVER_LAZY_WORKER_DISABLE` | leaving the queue worker of the server asleep during a decode for which no task arrives |
 | `LLAMA_QSA_POOL_LIST_DISABLE` | the list of the new pools of the sparse attention of Qwen4. Without it each batch goes through all pools of the chat and clears a table for the whole context |
+| `LLAMA_TOKENIZE_KNOWN_TEXTS_DISABLE` | reusing the tokens of the last 4 texts of 4 KiB to 16 MiB: a request of a growing chat only tokenizes the text from the last special token that it shares with an earlier one. It is only used for BPE vocabularies whose special tokens cannot overlap (all Qwen models), and with the special tokens in the text parsed. The tokenizer keeps at most 4 texts with their tokens in RAM for each loaded model, a fifth one replaces the one that was not used for the longest time |
 
 ### Peer Access
 
