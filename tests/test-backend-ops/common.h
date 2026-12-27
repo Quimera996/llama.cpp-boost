@@ -9,6 +9,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -296,6 +299,47 @@ const char * test_group_name(test_group group);
 static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
 
 test_group test_op_group(ggml_op op);
+
+// whether the CUDA backend launches a kernel variant that it counts for the tests (ggml_cuda_counted): start it before the graph runs
+struct cuda_variant_check {
+    typedef uint64_t (*launches_t)(ggml_backend_dev_t dev, const char * variant, int * cc);
+
+    const char *       variant;
+    bool               is_cuda = false;
+    launches_t         fn      = nullptr;
+    ggml_backend_dev_t dev     = nullptr;
+    int                cc      = 0;
+    uint64_t           n_start = 0;
+
+    explicit cuda_variant_check(const char * variant) : variant(variant) {}
+
+    void start(ggml_context * ctx) {
+        dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ggml_get_first_tensor(ctx)->buffer));
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        is_cuda = reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+        fn      = is_cuda ? (launches_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_counted_launches") : nullptr;
+        n_start = fn ? fn(dev, variant, &cc) : 0;
+    }
+
+    // expected: on compute capability 8.9, if the variant is only used there
+    bool ok(bool expected, bool only_ada = true) {
+        if (!is_cuda) {
+            return true;
+        }
+        const bool launched = fn && fn(dev, variant, &cc) != n_start;
+        if (fn && ((only_ada && cc != 890) || launched == expected)) {
+            return true;
+        }
+        printf("[%s %s] ", variant, !fn ? "is not counted" : launched ? "launched" : "not launched");
+        return false;
+    }
+};
+
+// true if the environment variable is set to a number other than 0, as ggml_cuda_env_flag
+static inline bool env_flag(const char * name) {
+    const char * env = getenv(name);
+    return env != nullptr && atoi(env) != 0;
+}
 
 struct test_case {
     virtual ~test_case() {}

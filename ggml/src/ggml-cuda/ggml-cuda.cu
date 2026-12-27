@@ -150,6 +150,11 @@ bool ggml_cuda_env_flag(const char * name) {
     return env != nullptr && std::atoi(env) != 0;
 }
 
+uint64_t & ggml_cuda_counted_launches(ggml_cuda_counted variant) {
+    static thread_local uint64_t n_launches[GGML_CUDA_COUNTED_N];
+    return n_launches[variant];
+}
+
 static int ggml_cuda_env_int(const char * name, int default_value) {
     const char * env = getenv(name);
     return env != nullptr ? std::atoi(env) : default_value;
@@ -4448,6 +4453,18 @@ static uint64_t ggml_backend_cuda_moe_vec_small_k_launches(ggml_backend_dev_t de
     return ggml_cuda_moe_vec_small_k_launches();
 }
 
+// For tests: see ggml_cuda_counted, and the compute capability of the device.
+static uint64_t ggml_backend_cuda_counted_launches(ggml_backend_dev_t dev, const char * variant, int * cc) {
+    static const char * names[GGML_CUDA_COUNTED_N] = { "top_k_rows_warp" };
+    *cc = ggml_cuda_info().devices[((ggml_backend_cuda_device_context *) dev->context)->device].cc;
+    for (int i = 0; i < GGML_CUDA_COUNTED_N; ++i) {
+        if (strcmp(variant, names[i]) == 0) {
+            return ggml_cuda_counted_launches((ggml_cuda_counted) i);
+        }
+    }
+    GGML_ABORT("unknown kernel variant %s", variant);
+}
+
 static uint64_t ggml_backend_cuda_mmvq_src1_reuses() {
     return ggml_cuda_mmvq_src1_reuses();
 }
@@ -4483,6 +4500,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_vec_small_k_launches") == 0) {
         return (void *)ggml_backend_cuda_moe_vec_small_k_launches;
+    }
+    if (strcmp(name, "ggml_backend_cuda_counted_launches") == 0) {
+        return (void *)ggml_backend_cuda_counted_launches;
     }
     if (strcmp(name, "ggml_backend_cuda_mmvq_src1_reuses") == 0) {
         return (void *)ggml_backend_cuda_mmvq_src1_reuses;

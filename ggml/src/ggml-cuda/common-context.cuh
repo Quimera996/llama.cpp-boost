@@ -92,6 +92,13 @@ const ggml_cuda_device_info & ggml_cuda_info();
 // true if the environment variable is set to a number other than 0
 bool ggml_cuda_env_flag(const char * name);
 
+// for tests: how often the calling thread launched a kernel variant that gives the same results as the one it replaces
+enum ggml_cuda_counted {
+    GGML_CUDA_COUNTED_TOP_K_ROWS_WARP, // row lists with a warp per pick
+    GGML_CUDA_COUNTED_N,
+};
+uint64_t & ggml_cuda_counted_launches(ggml_cuda_counted variant);
+
 bool ggml_cuda_pool_debug_enabled();
 
 struct ggml_cuda_pool {

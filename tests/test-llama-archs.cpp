@@ -2305,6 +2305,7 @@ static int test_qwen4_pool_tables(const size_t seed, const float stdev, const ch
         { "copied with uploaded tables",         "LLAMA_QSA_POOL_TABLES_DISABLE",      "1",     false, false, true  },
         { "copied",                              "LLAMA_QSA_POOL_VIEW_DISABLE",        "1",     true,  false, true  },
         { "in place",                            nullptr,                              nullptr, true,  true,  false },
+        { "in place, lists: thread per entry",   "GGML_CUDA_DISABLE_TOP_K_ROWS_WARP",  "1",     true,  true,  false },
     };
 
     const uint32_t n_ctx = 512;

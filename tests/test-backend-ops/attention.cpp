@@ -1191,8 +1191,20 @@ struct test_top_k_rows : public test_top_k_mask {
     const int64_t   n_pad;
     const int64_t   n_group;
 
+    cuda_variant_check warp_per_pick = cuda_variant_check("top_k_rows_warp");
+
     std::string vars() override {
         return VARS_TO_STR11(type_res, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, n_group);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const bool expected = n_group == 1 && !env_flag("GGML_CUDA_DISABLE_TOP_K_ROWS_WARP");
+        return warp_per_pick.ok(expected, false) ? test_top_k_mask::err(a, b, n) : INFINITY;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        warp_per_pick.start(ctx);
+        test_top_k_mask::initialize_tensors(ctx);
     }
 
     test_top_k_rows(ggml_type type_res = GGML_TYPE_I32, int64_t n_kv = 256, int64_t n_blk = 4, int64_t n_pick = 64,
@@ -1380,6 +1392,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_rows(type, 512, 8, 16, 32, 7, true, 5, 4, 37));
         test_cases.emplace_back(new test_top_k_rows(type, 256, 0, 0, 16, 0, false, 32, 1, 0));
         test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 200, 32, 5, false, 3, 2, 11));
+        test_cases.emplace_back(new test_top_k_rows(type, 2000, 40, 50, 33, 3, true, 3, 2, 70));
+        test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 1, 3, true, 5, 1, 0));
         // QSA decode: 512 pools of 4 cells and 3 tail cells, padded to 2304
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 1, 1, 253, true));
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 4, 1, 253));

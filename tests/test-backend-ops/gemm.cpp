@@ -7,11 +7,6 @@
 #include <random>
 #include <utility>
 
-// as ggml_cuda_env_flag
-static bool env_flag(const char * name) {
-    const char * env = getenv(name);
-    return env != nullptr && atoi(env) != 0;
-}
 
 // The persistent SYCL weight reorder installs on the first small-batch mul_mat; a
 // later >8-column mul_mat on the same weight goes through the fused-dequant GEMM /

@@ -350,6 +350,7 @@ These environment variables turn off kernels and fusions, e.g. to compare speed 
 | `GGML_CUDA_DISABLE_SCALE_SILU_FUSION` | the fusion of SCALE and SILU in the hyper-connections of Qwen4 |
 | `GGML_CUDA_DISABLE_SIGMOID_MUL_ADD_FUSION` | the fusion that adds a gated shared expert |
 | `GGML_CUDA_DISABLE_CONVERT_HC` | sharing the 8-bit rows of the hyper-connections between matrix multiplications |
+| `GGML_CUDA_DISABLE_TOP_K_ROWS_WARP` | the kernel with a warp per picked block for the row lists of one token (sparse attention of Qwen4) |
 | `LLAMA_QSA_POOL_TABLES_DISABLE` | computing the pool tables of the sparse attention of Qwen4 in the graph, and with it the next one, on all backends |
 | `LLAMA_QSA_POOL_VIEW_DISABLE` | reading the pooled keys of the sparse attention of Qwen4 in the chat memory instead of an F32 copy, on all backends. Without the copy the compute buffer is smaller: with 450k cells about 880 MiB for `-ub 2048`, with `-ub 1024` it stays the same. The MoE cache borrows from that buffer, so give what is saved to `--moe-cache-mib` |
 

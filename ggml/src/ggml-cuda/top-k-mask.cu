@@ -143,10 +143,12 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     }
 }
 
-// one thread per list entry, blockIdx.x is the row: the cell of a live pick or an extra cell, else -1
+// blockIdx.x is the row, each list entry is the cell of a live pick or an extra cell, else -1
 // the picks are listed in pick order, as in the grouped kernel: the order of top_k is unspecified and the list order
 // is the order of the attention sums
-template <typename T>
+// warp_per_pick: the lanes of a warp rank one pick together and write its cells, the entries after the picks take a thread each.
+// otherwise each thread writes one entry, and ranks its pick alone
+template <typename T, bool warp_per_pick>
 static __global__ void top_k_rows_kernel(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
         const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
@@ -175,10 +177,50 @@ static __global__ void top_k_rows_kernel(
     }
     __syncthreads();
 
-    const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
-    if (e < n_res) {
-        int32_t c = -1;
-        int64_t d = e;
+    const auto cell_of_pick = [&](const int32_t p, const int64_t i) -> int32_t {
+        bool live = p >= 0 && p < n_pick;
+        if (live && score) {
+            live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
+        }
+        return !live ? -1 : blocks ? blocks[i*sb0 + p*sb1] : p;
+    };
+    const auto cell_after_picks = [&](const int64_t e) -> int32_t {
+        return e < n_top*n_blk + n_extra ? extra[(e - n_top*n_blk)*se0 + i1*se1 + i2*se2 + i3*se3] : -1;
+    };
+    const auto emit = [&](const int64_t e, const int32_t c) {
+        const bool valid = c >= 0 && c < n_kv;
+        if constexpr (std::is_same_v<T, int32_t>) {
+            dst_row[e] = valid ? c : -1;
+        } else {
+            dst_row[e] = ggml_cuda_cast<T>(valid ? 0.0f : -INFINITY);
+        }
+    };
+
+    if constexpr (warp_per_pick) {
+        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+        const int     lane      = threadIdx.x % warp_size;
+        const int64_t k         = int64_t(blockIdx.y)*(blockDim.x/warp_size) + threadIdx.x/warp_size;
+        if (k < n_top) {
+            const int32_t p = picks[k];
+            int r = 0;
+            for (int64_t j = lane; j < n_top; j += warp_size) {
+                r += picks[j] < p || (picks[j] == p && j < k);
+            }
+            r = warp_reduce_sum<warp_size>(r);
+            for (int64_t i = lane; i < n_blk; i += warp_size) {
+                emit(r*n_blk + i, cell_of_pick(p, i));
+            }
+        } else {
+            const int64_t e = n_top*n_blk + (k - n_top)*warp_size + lane;
+            if (e < n_res) {
+                emit(e, cell_after_picks(e));
+            }
+        }
+    } else {
+        const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
+        if (e >= n_res) {
+            return;
+        }
         if (e < n_top*n_blk) {
             const int64_t k = e / n_blk;
             const int32_t p = picks[k];
@@ -186,25 +228,9 @@ static __global__ void top_k_rows_kernel(
             for (int64_t j = 0; j < n_top; ++j) {
                 r += picks[j] < p || (picks[j] == p && j < k);
             }
-            d = r*n_blk + e % n_blk;
-            bool live = p >= 0 && p < n_pick;
-            if (live && score) {
-                live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
-            }
-            if (live) {
-                c = blocks ? blocks[(e % n_blk)*sb0 + p*sb1] : p;
-            }
-        } else if (e < n_top*n_blk + n_extra) {
-            c = extra[(e - n_top*n_blk)*se0 + i1*se1 + i2*se2 + i3*se3];
-        }
-        if (c < 0 || c >= n_kv) {
-            c = -1;
-        }
-
-        if constexpr (std::is_same_v<T, int32_t>) {
-            dst_row[d] = c;
+            emit(r*n_blk + e % n_blk, cell_of_pick(p, e % n_blk));
         } else {
-            dst_row[d] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
+            emit(e, cell_after_picks(e));
         }
     }
 }
@@ -375,15 +401,26 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
-    const int block_size = 256;
+    const int64_t n_top = top_k->ne[0];
+    const int64_t n_blk = blocks ? blocks->ne[0] : 1;
 
-    GGML_ASSERT((n_res + block_size - 1)/block_size <= 65535);
+    const int block_size = 256;
+    const int warp_size  = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // not static: the tests compare the results with and without
+    const bool warp_per_pick = !ggml_cuda_env_flag("GGML_CUDA_DISABLE_TOP_K_ROWS_WARP") && n_res >= n_top*n_blk;
+    if (warp_per_pick) {
+        ggml_cuda_counted_launches(GGML_CUDA_COUNTED_TOP_K_ROWS_WARP)++;
+    }
+    const int64_t n_threads = warp_per_pick ? (n_top + (n_res - n_top*n_blk + warp_size - 1)/warp_size)*warp_size : n_res;
+
+    GGML_ASSERT((n_threads + block_size - 1)/block_size <= 65535);
     const dim3 block_dims(block_size, 1, 1);
-    const dim3 grid_dims(ggml_nrows(dst), (n_res + block_size - 1)/block_size, 1);
+    const dim3 grid_dims(ggml_nrows(dst), (n_threads + block_size - 1)/block_size, 1);
     const size_t smem = top_k->ne[0]*sizeof(int32_t);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
 
-    ggml_cuda_kernel_launch(top_k_rows_kernel<T>, launch_params,
+    ggml_cuda_kernel_launch(warp_per_pick ? top_k_rows_kernel<T, true> : top_k_rows_kernel<T, false>, launch_params,
             (const int32_t *) top_k->data,
             score  ? (const float   *) score->data  : nullptr,
             blocks ? (const int32_t *) blocks->data : nullptr,
