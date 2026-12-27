@@ -7999,7 +7999,7 @@ struct test_mul_mat_id_layout : public test_case {
     // the condition in mul_mat_vec_q_moe_small_k_try for compute capability 8.9, whole blocks of 16 rows and at most 3 loops
     bool expect_one_warp() const {
         return getenv("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") == nullptr && k <= 3*32*32 && m % 16 == 0 &&
-            (type_a == GGML_TYPE_IQ2_XXS || type_a == GGML_TYPE_Q2_0);
+            (type_a == GGML_TYPE_IQ2_XXS || type_a == GGML_TYPE_IQ2_XS || type_a == GGML_TYPE_IQ2_S || type_a == GGML_TYPE_Q2_0);
     }
 
     bool run_whole_graph() override { return true; }
@@ -16146,18 +16146,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Experts of Inkling 2 Mini at one token: gate and up in one matrix (one input for all experts), then down (one input each)
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 16, 8, true,  2304, 1, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XS,  GGML_TYPE_F32, 16, 8, true,  2304, 1, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S,   GGML_TYPE_F32, 16, 8, true,  2304, 1, 2304));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,    GGML_TYPE_F32, 16, 8, false, 2304, 1, 1152));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL,  GGML_TYPE_F32, 16, 8, false, 2304, 1, 1152));
     // The same against MUL_MAT: every loop count of the one-warp layout (K up to 1024, 2048, 3072) and a K without idle warps
     // (3328). The layout needs whole blocks of 16 rows: 36 and 2300 rows fall back, 48 and 2304 do not.
     for (int64_t k : {256, 1024, 1280, 2048, 2304, 3072, 3328}) {
-        for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0}) {
+        for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0}) {
             test_cases.emplace_back(new test_mul_mat_id_layout(type, 5, 3, true,  64, k));
             test_cases.emplace_back(new test_mul_mat_id_layout(type, 5, 3, false, 64, k));
         }
     }
     for (int64_t m : {36, 48, 2300, 2304}) {
-        test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_IQ2_XXS, 10, 8, true,  m, 2304));
+        for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+            test_cases.emplace_back(new test_mul_mat_id_layout(type,          10, 8, true,  m, 2304));
+        }
         test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_Q2_0,    10, 8, false, m, 1152));
     }
 

@@ -1218,7 +1218,7 @@ static int mmvq_moe_small_k_n_iter(const int64_t ncols_x) {
 static bool mmvq_moe_small_k_fits(const ggml_type type, const int64_t ncols_x, const int64_t nrows_x, const int cc) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") != nullptr;
     return !disabled && cc == GGML_CUDA_CC_ADA_LOVELACE && get_device_table_id(cc) == MMVQ_PARAMETERS_GENERIC &&
-        (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_0) &&
+        (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q2_0) &&
         nrows_x % (MMVQ_MOE_SMALL_K_NWARPS*MMVQ_MOE_SMALL_K_ROWS) == 0 &&
         mmvq_moe_small_k_n_iter(ncols_x) <= 3; // with 4 there is no idle warp to remove
 }
@@ -1247,7 +1247,7 @@ static bool mul_mat_vec_q_moe_small_k_try(
         const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const int nchannels_dst, const int cc, cudaStream_t stream) {
-    if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_0) {
+    if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q2_0) {
         static_assert(ggml_cuda_type_traits<type>::qk * get_vdr_mmvq(type) / ggml_cuda_type_traits<type>::qi == 32, "see mmvq_moe_small_k_n_iter");
         if (!mmvq_moe_small_k_fits(type, ncols_x, nrows_x, cc)) {
             return false;
