@@ -11,6 +11,9 @@
 // the most rows (tokens, or controllers of one token) the fused loop controller handles, larger batches use the matrix multiplications
 #define GGML_CUDA_LOOP_CTRL_MAX_ROWS 8
 
+// the longest relative-position vector the fused bias kernel handles, Inkling 2's n_relative
+#define GGML_CUDA_REL_BIAS_MAX_K 16
+
 // situ(g, u) = (s1*tanh(s0*g + b0) + b1)*sigmoid(g)*(s3*tanh(s2*u + b2) + b3), with s and b of the four SCALE nodes
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         const float * s, const float * b, ggml_tensor * dst);
@@ -72,3 +75,7 @@ struct ggml_cuda_loop_ctrl_args {
 };
 
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_cuda_loop_ctrl_args & args);
+
+// relative-position bias: dst[j, c] = w[:, j] . r[:, c] - s[c] for the rows j of w, -s[c] for the zero rows padded after them
+void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
+        ggml_tensor * dst);

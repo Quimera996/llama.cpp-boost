@@ -1511,7 +1511,7 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
 
     // one bit for each log line that a context prints once (tests/test-llama-archs.cpp looks for them):
-    // 0-15 the forms of the loop controller (fusion.cu)
+    // 0-15 the forms of the loop controller, 16 the relative-position bias (fusion.cu)
     uint64_t logged_once = 0;
 
 #ifdef USE_CUDA_GRAPH

@@ -37,3 +37,12 @@ On NVIDIA cards with compute capability 10.0 and above (RTX 50) a single Q8_0 co
 | Variable | Effect |
 |---|---|
 | `LLAMA_STACKED_ATTN_DISABLE=1` | a matmul for each projection |
+
+## Relative-position bias in one kernel
+
+The bias table of the dense attention (pad, matmul, subtract the sinks) is one kernel on CUDA.
+
+| Variable | Effect |
+|---|---|
+| `GGML_CUDA_DISABLE_REL_BIAS_FUSION=1` | three ops, the matmul with the TF32 precision of cuBLAS |
+| `LLAMA_INKLING_AS_CUDA=1` | for tests: every backend gets the graph that is built for CUDA. Read at each graph build |

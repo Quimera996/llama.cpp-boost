@@ -2740,6 +2740,8 @@ struct llama_model_inkling2 : public llama_model_base {
     // whether a merged tensor may read these weights: one type and one buffer, stored as is, and nothing that build_lora_mm
     // looks up by weight. Does not check that they are adjacent
     bool can_merge_weights(const std::vector<ggml_tensor *> & parts, ggml_type type) const;
+    // whether LLAMA_INKLING_AS_CUDA is set
+    static bool env_as_cuda();
     // a tensor without memory of its own over adjacent weights, the first one at first
     static ggml_tensor * merge_weights(ggml_context * ctx, const ggml_tensor * first, int64_t n_rows, int64_t n_batch, const char * name, int il);
 
@@ -2796,6 +2798,10 @@ struct llama_model_inkling2 : public llama_model_base {
         std::vector<std::pair<std::pair<bool, ggml_backend_dev_t>, bool>> banded_dev_ok;
         // single-token ubatch over a cache type that the dense path converts to F16 whole
         bool decode_banded = false;
+        // LLAMA_INKLING_AS_CUDA: every layer takes the graph choices of a layer on CUDA
+        bool all_as_cuda = false;
+        // whether the layers on dev take the graph choices that are made for CUDA only
+        bool as_cuda(ggml_backend_dev_t dev) const;
         // [base, swa] contiguous mask of the banded attention, shared by the layers of a graph
         ggml_tensor * mask_banded[2] = { nullptr, nullptr };
         // I32 [n_tokens] query positions of the banded attention, used when it takes the cell positions

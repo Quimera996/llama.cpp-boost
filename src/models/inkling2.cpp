@@ -47,6 +47,13 @@ static int64_t inkling2_dense_kv_max() {
     return v;
 }
 
+// LLAMA_INKLING_AS_CUDA=1: every layer takes the graph choices that are made for a layer on CUDA only: the banded decode
+// step and the node order of the dense bias (for tests of the graph without a CUDA device)
+bool llama_model_inkling2::env_as_cuda() {
+    const char * env = getenv("LLAMA_INKLING_AS_CUDA");
+    return env != nullptr && atoi(env) != 0;
+}
+
 static int inkling2_banded_pos_mode() {
     static const int mode = [] {
         const char * env = getenv("LLAMA_INKLING_BANDED_POS");
@@ -534,6 +541,10 @@ ggml_tensor * llama_model_inkling2::graph::control_qkv(ggml_tensor * cur, ggml_t
             ggml_view_2d(ctx0, fg, n_embd, 3, fg->nb[1], n_embd*fg->nb[0]));
 }
 
+bool llama_model_inkling2::graph::as_cuda(ggml_backend_dev_t dev) const {
+    return all_as_cuda || (dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0);
+}
+
 bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     const auto * cache = swa ? attn->mctx->get_swa() : attn->mctx->get_base();
     const int64_t hd = hparams.n_embd_head_k(il);
@@ -550,7 +561,7 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     if (!dev) {
         return false;
     }
-    if (decode_banded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+    if (decode_banded && !as_cuda(dev)) {
         return false;
     }
     for (const auto & [key, ok] : banded_dev_ok) {
@@ -592,6 +603,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     const bool kv_converted = tk == tv ?
         tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
         tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16);
+    all_as_cuda = llama_model_inkling2::env_as_cuda();
     decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && kv_converted;
     // a few-token ubatch (speculative verify, prompt tails) over a short enough cache stays dense too: the FA tile
     // kernel with the indexed bias beats the banded op plus its merge there. n_kv is part of can_reuse(), so a reused
@@ -902,11 +914,25 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
             }
         } else {
+            // A layer on CUDA: Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and the
+            // backend can fuse them, and the bias before the K/V stores (the order of ggml-org/llama.cpp#33726).
+            // The other layers keep their order: with partial offload on Metal the new one adds graph splits
+            const bool   fuse_order = as_cuda(model.dev_layer(il));
+            ggml_tensor * sinks_row = ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens);
+            if (fuse_order) {
+                ggml_build_forward_expand(gf, Rcur);
+                ggml_build_forward_expand(gf, sinks_row);
+            }
+
             // project before gathering: only the gathered bias is n_kv x n_tokens x n_head
             ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
             // per-query sink t: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s)))
-            table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            table = ggml_sub(ctx0, table, sinks_row);
+
+            if (fuse_order) {
+                ggml_build_forward_expand(gf, table);
+            }
 
             // zero sinks, filled once per graph and layer device
             ggml_tensor *& zero = clip_limits[{ { model.dev_layer(il), -n_head }, 0.0f }];

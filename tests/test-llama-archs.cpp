@@ -1262,6 +1262,7 @@ static double check_single_token_decode(llama_model * model, llama_context * lct
 }
 
 struct decode_trace {
+    std::vector<ggml_op>     nodes;   // the ops with the views
     std::vector<std::string> ops;     // the ops without the views, a CONCAT with its dim
     std::vector<std::string> weights; // what the matmuls read as src0
     std::vector<std::string> merged;  // the merged weights among them, see post_load_data of llama_model_inkling2 and llama_model_inkling2_loop
@@ -1364,7 +1365,10 @@ static decode_trace trace_decode(llama_model * model, const std::vector<llama_to
             }
             return true;
         }
-        if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
+        if (ask) {
+            trace.nodes.push_back(t->op);
+        }
+        if (ask && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
             std::string op = ggml_op_desc(t);
             if (t->op == GGML_OP_CONCAT) {
                 op += std::to_string(t->op_params[0]);
@@ -1412,6 +1416,19 @@ static int count_loop_ctrl_chains(llama_model * model, const std::vector<llama_t
 
     int n_chains = 0;
     for (auto it = ops.begin(); (it = std::search(it, ops.end(), chain.begin(), chain.end())) != ops.end(); it += chain.size()) {
+        n_chains++;
+    }
+    return n_chains;
+}
+
+// the CUDA backend fuses the relative-position bias of the dense attention only if its three nodes follow each other, views
+// included (ggml_cuda_try_fuse_rel_bias): count them. For a model on the CPU, as above
+static int count_rel_bias_chains(llama_model * model, const std::vector<llama_token> & tokens) {
+    const std::vector<ggml_op> nodes = trace_decode(model, tokens).nodes;
+    const std::vector<ggml_op> chain = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+
+    int n_chains = 0;
+    for (auto it = nodes.begin(); (it = std::search(it, nodes.end(), chain.begin(), chain.end())) != nodes.end(); it += chain.size()) {
         n_chains++;
     }
     return n_chains;
@@ -1486,12 +1503,24 @@ struct env_guard {
     env_guard & operator=(const env_guard &) = delete;
 };
 
+// whether the CUDA backend fuses the relative-position bias of the dense attention (ggml_cuda_try_fuse_rel_bias): not with these variables
+static bool cuda_fuses_rel_bias() {
+    for (const char * name : { "GGML_CUDA_DISABLE_REL_BIAS_FUSION", "GGML_CUDA_DISABLE_FUSION" }) {
+        const char * disable = getenv(name);
+        if (disable && atoi(disable) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // what the log callback of test_backends collects for the checks of the Inkling 2 graph. The parts of the loader are from the last load,
 // the forms are those seen since they were reset: a context of the CUDA backend logs each form once
 struct inkling2_log {
     int  n_merged_ctrl   = -1;    // see llama_model_inkling2_loop::post_load_data
     int  n_stacked_attn  = -1;    // see llama_model_inkling2::post_load_data
     int  loop_ctrl_fused = 0;     // see loop_ctrl_fused_form
+    bool rel_bias_fused  = false; // the first relative-position bias (ggml_cuda_try_fuse_rel_bias)
 };
 
 // Inkling 2 with Q8_0 attention projections: on CUDA and Metal the loader stacks those of a layer (llama_model_inkling2::post_load_data)
@@ -1864,6 +1893,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         sscanf(text, "post_load_data: merged %d loop controls", &ud->n_merged_ctrl);
         sscanf(text, "post_load_data: stacked the attention projections of %d layers", &ud->n_stacked_attn);
         ud->loop_ctrl_fused |= parse_loop_ctrl_fused(text);
+        ud->rel_bias_fused  |= strstr(text, "relative-position bias fused") != nullptr;
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -2166,6 +2196,59 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 if (test_ok) {
                                     // not the NMSE vs. CPU of the row, which passed
                                     status_nmse = "\033[1;31mFAIL\033[0m (stacked)";
+                                    snprintf(nmse_str, sizeof(nmse_str), "(see above)");
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && dc.devs.size() == 1 && !dc.host_experts) {
+                            const std::string reg  = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dc.devs[0]));
+                            const bool        cuda = reg == "CUDA";
+
+                            // what each check found
+                            std::vector<std::string> errs;
+                            auto add_err = [&](const std::string & name, const std::string & err) {
+                                if (!err.empty()) {
+                                    errs.push_back(name + ": " + err);
+                                }
+                            };
+                            // the relative-position bias of a dense attention on CUDA: one chain per visit, for one token and for two.
+                            // Without a CUDA device: the CPU graph with the choices of CUDA has them, and has none without
+                            const int n_visit = arch == LLM_ARCH_INKLING2_LOOP ? 6 : looped ? 4 : 3;
+                            for (const size_t n_tokens : { 1, 2 }) {
+                                const std::vector<llama_token> batch_tokens(tokens.begin(), tokens.begin() + n_tokens);
+                                int n_chains = 0;
+                                if (cuda) {
+                                    n_chains = count_rel_bias_chains(model_and_ctx_dev.first.get(), batch_tokens);
+                                } else if (getenv("LLAMA_INKLING_AS_CUDA") == nullptr) {
+                                    const int n_chains_cpu = count_rel_bias_chains(model_and_ctx_cpu.first.get(), batch_tokens);
+                                    if (n_chains_cpu != 0) {
+                                        add_err("graph", std::to_string(n_chains_cpu) + " relative-position bias chains in a graph that is not for CUDA");
+                                    }
+                                    const env_guard as_cuda("LLAMA_INKLING_AS_CUDA", "1");
+                                    n_chains = count_rel_bias_chains(model_and_ctx_cpu.first.get(), batch_tokens);
+                                } else {
+                                    n_chains = n_visit;
+                                }
+                                if (n_chains != n_visit) {
+                                    add_err("graph", std::to_string(n_chains) + " relative-position bias chains for " + std::to_string(n_tokens) +
+                                        " tokens, not " + std::to_string(n_visit));
+                                }
+                            }
+                            // and the CUDA backend fuses it: the context of the trace logs it
+                            if (cuda && cuda_fuses_rel_bias()) {
+                                ud.rel_bias_fused = false;
+                                trace_decode(model_and_ctx_dev.first.get(), { tokens[0] });
+                                if (!ud.rel_bias_fused) {
+                                    add_err("graph", "the relative-position bias was not fused");
+                                }
+                            }
+                            for (const std::string & err : errs) {
+                                LOG("\n%s: relative attention, %s\n", __func__, err.c_str());
+                                if (test_ok) {
+                                    // not the NMSE vs. CPU of the row, which passed
+                                    status_nmse = "\033[1;31mFAIL\033[0m (rel attn)";
                                     snprintf(nmse_str, sizeof(nmse_str), "(see above)");
                                 }
                                 test_ok = false;
