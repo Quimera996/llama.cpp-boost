@@ -288,10 +288,9 @@ struct server_batch {
         tokens.resize(n);
     }
 
-    // remove the entries of a slot from index `from` on, only for slots that feed tokens, not embeddings
+    // remove the entries of a slot from index `from` on, their embeddings stay unused until clear()
     void remove_slot(int32_t id_slot, int32_t from) {
         tokens.erase(std::remove_if(tokens.begin() + from, tokens.end(), [&](const auto & t) {
-            GGML_ASSERT(t.id_slot != id_slot || t.i_embd < 0);
             return t.id_slot == id_slot;
         }), tokens.end());
     }
@@ -429,7 +428,7 @@ struct server_slot {
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
-    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
+    // KV preemption, and recovery after a failed batch: tokens to recompute, the state to go back to and the number of releases seen when it was paused
     // the checkpoints stay valid, the recompute makes the same tokens
     llama_tokens preempt_tokens;
     decltype(server_prompt::checkpoints) preempt_checkpoints;
@@ -1337,6 +1336,7 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        params_base.moe_cache_staged = true; // see recover_slots
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -5050,6 +5050,89 @@ private:
 
         server_slot * victim = get_slot_by_id(id_victim);
 
+        pause_slot(victim, off);
+
+        metrics.n_kv_preempted++;
+        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+
+        // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
+        // prompt_clear() ends the sharing, the recompute fills cells of its own
+        victim->prompt_clear();
+        victim->preempt_epoch = n_slot_release;
+
+        return true;
+    }
+
+    // some experts did not get to the MoE cache in time (llama_process returned -4): the last sub-batch wrote wrong data to the memory of its slots
+    // go back to the last checkpoint of each slot, the tokens after it are recomputed and then the request goes on where it was
+    // nothing was sampled from the sub-batch. A request that cannot be recomputed ends with an error
+    void recover_slots(int32_t off, int32_t n_tokens) {
+        const auto infos = get_slot_infos();
+
+        std::vector<server_slot *> failed;
+        std::vector<server_slot *> lost;
+        for (auto & slot : slots) {
+            if (std::none_of(batch.tokens.begin() + off, batch.tokens.begin() + off + n_tokens, [&](const auto & t) { return t.id_slot == slot.id; })) {
+                continue;
+            }
+            const auto info = std::find_if(infos.begin(), infos.end(), [&](const auto & i) { return i.id == slot.id; });
+            GGML_ASSERT(info != infos.end());
+            if (server_slot_sched::can_recompute(*info)) {
+                failed.push_back(&slot);
+                continue;
+            }
+            lost.push_back(&slot);
+            // the requests that wait for the prompt of this one
+            for (auto & other : slots) {
+                if (other.state == SLOT_STATE_WAIT_OTHER && other.task->id_parent == slot.task->id) {
+                    lost.push_back(&other);
+                }
+            }
+        }
+
+        for (server_slot * slot : lost) {
+            drop_from_batch(slot, off);
+            send_error(*slot, "Some experts were read too slowly from the disk, please send the request again.");
+            slot->release();
+            slot->prompt_clear();
+        }
+
+        for (server_slot * slot : failed) {
+            pause_slot(slot, off);
+
+            // the checkpoints stay with the prompt too: if the request ends during the recompute, the next one can use them
+            slot->prompt.checkpoints = slot->preempt_checkpoints;
+
+            const int32_t n_valid = slot->prompt.n_tokens();
+            const auto    pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+
+            auto reuse = slot->prompt.get_reuse(n_valid, /* has_new_tokens = */ true, n_swa_reuse, pos_min);
+            if (reuse.ckpt) {
+                const auto & cur = *reuse.ckpt;
+                if (cur.load_tgt(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
+                    cur.load_dft(ctx_dft, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                    common_speculative_set_state(spec.get(), slot->id, cur.data_spec);
+                } else {
+                    reuse = {};
+                }
+            }
+
+            if (reuse.n_past > 0) {
+                slot->prompt.tokens.keep_first(reuse.n_past);
+                slot->mem.seq_rm(slot->id, slot->prompt.tokens.pos_next(), -1);
+            } else {
+                slot->prompt_clear();
+                slot->preempt_epoch = n_slot_release - 1; // it does not wait for another request
+            }
+
+            const int32_t n_redo = (int32_t) slot->preempt_tokens.size() - slot->prompt.n_tokens();
+            SLT_WRN(*slot, "a batch failed because experts were read too slowly, back to token %d%s\n", slot->prompt.n_tokens(),
+                    n_redo > 0 ? string_format(", recomputing %d tokens", n_redo).c_str() : "");
+        }
+    }
+
+    // take the entries of the slot from `off` on out of the batch, returns their number
+    int32_t drop_from_batch(server_slot * victim, int32_t off) {
         // the entries of the victim that are not decoded yet and sit before batch index i
         const auto n_removed_before = [&](int32_t i) {
             return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
@@ -5071,6 +5154,13 @@ private:
         const int32_t n_removed = n_removed_before(batch.size());
         batch.remove_slot(victim->id, off);
 
+        return n_removed;
+    }
+
+    // drop_from_batch, and keep what the request needs to go on after its tokens are recomputed
+    void pause_slot(server_slot * victim, int32_t off) {
+        const int32_t n_removed = drop_from_batch(victim, off);
+
         victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
 
         // the drafts were in the entries removed above, they are made again after resuming
@@ -5088,16 +5178,7 @@ private:
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
         }
 
-        metrics.n_kv_preempted++;
-        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
-
-        // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
-        // prompt_clear() ends the sharing, the recompute fills cells of its own
-        victim->prompt_clear();
-        victim->state         = SLOT_STATE_PREEMPTED;
-        victim->preempt_epoch = n_slot_release;
-
-        return true;
+        victim->state = SLOT_STATE_PREEMPTED;
     }
 
     // returns true = success ; false = retry with smaller batch size
@@ -5142,6 +5223,11 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        if (ret == -4) {
+            recover_slots(off, batch.view.size());
+            return false; // go on with the other slots of the batch
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot

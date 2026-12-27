@@ -1176,6 +1176,10 @@ static bool can_release_cells(const server_slot_info & slot) {
     return !slot.is_paused || slot.prompt->n_tokens() > 0;
 }
 
+bool server_slot_sched::can_recompute(const server_slot_info & slot) {
+    return can_preempt(slot);
+}
+
 int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const {
     GGML_ASSERT(slots.size() == n_undecoded.size());
 

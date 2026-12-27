@@ -278,6 +278,9 @@ struct server_slot_sched {
     // id_slot: the slot of the task
     // n_have: tokens of the task that its slot already has
     server_slot_donor select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const;
+    // true if the tokens of the request can be processed again and the request can go on after that
+    static bool can_recompute(const server_slot_info & slot);
+
     // the KV cache is full: the request to pause so that the token of the slot `id_failed` can get a cell, -1 if none can be paused
     // n_undecoded: for each slot, the tokens in the batch that are not decoded yet, so they have no cells
     int select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const;
