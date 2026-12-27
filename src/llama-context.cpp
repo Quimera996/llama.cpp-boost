@@ -414,6 +414,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_staged    = params.moe_cache_staged;
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -670,7 +671,8 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
+                    cparams.moe_cache_cpu_share, cparams.moe_cache_staged);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -1159,6 +1161,9 @@ void llama_context::sched_reserve() {
     if (sched_created && !sched_child && moe_cache && memory &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
         moe_cache->warmup();
+    }
+    if (moe_cache && !model.no_alloc()) {
+        moe_cache->log_lookup(cparams);
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -2182,6 +2187,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (moe_cache) {
+        moe_cache->prepare();
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2246,6 +2255,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (moe_cache) {
+        moe_cache->computed();
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2354,12 +2366,19 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     cparams.causal_attn = causal_attn_org;
 
     if (!res) {
+        if (moe_cache) {
+            (void) moe_cache->finish();
+        }
         switch (status) {
             case GGML_STATUS_ABORTED:      return  2;
             case GGML_STATUS_ALLOC_FAILED: return -2;
             case GGML_STATUS_FAILED:       return -3;
             case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
         }
+    }
+
+    if (moe_cache && !moe_cache->finish()) {
+        return -4;
     }
 
     auto * t_logits  = res->get_logits();
@@ -2782,6 +2801,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            // a part of the graph may have been computed: the next one must not find it open
+            if (moe_cache) {
+                (void) moe_cache->finish();
+            }
+
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2947,6 +2971,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+
+        // here and not after the graph, so that the wait also covers the copies of the outputs
+        if (moe_cache && !moe_cache->finish()) {
+            synchronize();
+            return -4;
+        }
     } while (mctx->next());
 
     if (layer_inp_dev && ev_layer_inp_written) {
@@ -4670,6 +4700,12 @@ llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backe
     return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
 }
 
+void llama_context::moe_cache_test_stage(const llama_test_moe_cache_stage_params & params) {
+    if (moe_cache) {
+        moe_cache->test_stage(params);
+    }
+}
+
 size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
     return moe_cache ? moe_cache->borrow_size(dev) : 0;
 }
@@ -4856,6 +4892,9 @@ void llama_context::opt_epoch_iter(
             }
             copy_experts.reset();
             ggml_opt_eval(opt_ctx, result);
+            if (moe_cache) {
+                moe_cache->computed();
+            }
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }
@@ -4945,6 +4984,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_staged            =*/ false,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
@@ -5706,6 +5746,10 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
+}
+
+void llama_test_set_moe_cache_stage(struct llama_context * ctx, llama_test_moe_cache_stage_params params) {
+    ctx->moe_cache_test_stage(params);
 }
 
 size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {

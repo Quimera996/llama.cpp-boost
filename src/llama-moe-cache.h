@@ -6,9 +6,11 @@
 #include <memory>
 #include <vector>
 
+struct llama_cparams;
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+struct llama_test_moe_cache_stage_params;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -48,14 +50,16 @@ enum llama_moe_cache_scale {
 
 // keeps recently and repeatedly used experts of MoE layers in CPU memory (host or other CPU buffers) in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
-// for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
+// for small ubatches the device does both within the graph, if it implements the ops and can read the host experts,
+// or gets those that it cannot read from a thread that copies them to pinned memory (see llama_moe_stage)
 // with a CPU share it then also calls the host from within the graph for the misses it leaves to the CPU, which are computed while the device computes the others
 class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // staged: the caller of the context handles a failed graph (see finish), so experts that are not in pinned memory can be copied within the graph
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool staged);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -106,6 +110,19 @@ public:
     // LLAMA_MOE_CACHE_WARMUP=0 disables it
     void warmup();
 
+    // log which side looks up the cached layers, once, after borrowing
+    void log_lookup(const llama_cparams & cparams);
+
+    // before each graph is reused or built
+    void prepare();
+
+    // after each graph was queued
+    void computed();
+
+    // before the results of a graph are used, waits for a graph with staged copies: false if missing experts did not get to the device in time
+    // the results are invalid then, and so is what the graph wrote to the memory of the context. The cache is valid again
+    bool finish();
+
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
 
@@ -133,6 +150,8 @@ public:
     void build_borrow(const llm_graph_context & g, bool decoder) const;
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
+
+    void test_stage(const llama_test_moe_cache_stage_params & params);
 
 private:
     struct impl;

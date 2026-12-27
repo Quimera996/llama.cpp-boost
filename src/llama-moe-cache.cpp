@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-stage.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -243,6 +244,20 @@ struct moe_cache_lru {
         int32_t expert;
         int32_t slot;
     };
+
+    // empty the slots of the experts that the last lookup of layer il selected, they are at the same clock
+    void drop_last_used(int32_t il) {
+        const int64_t * begin = last_use.data() + make_key(il, 0);
+        const int64_t   last  = *std::max_element(begin, begin + n_expert);
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const int32_t s = slot_map[il][e];
+            if (begin[e] == last && s < n_slots) {
+                key_of[s]       = -1;
+                slot_map[il][e] = empty;
+                n_filled--;
+            }
+        }
+    }
 
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
@@ -1020,6 +1035,22 @@ struct llama_moe_cache::impl {
         size_t n_bytes = 0;
     };
 
+    // the device looks up the layers that use a stage only while their missing experts are in RAM: it cannot wait long for the disk, the host can
+    // the evidence are the copies of missing experts, of both sides: the device starts after n_fast graphs with lookups of the host in a row
+    // without a slow one, and the host takes over at the first slow graph of the device
+    // a graph is slow when its copies take more than slow_us per token: a few experts from the disk (5 ms each) do no harm, and a graph needs
+    // 16 times as many as the slowest one that is accepted to reach the time limit of the device (GGML_CACHE_STAGE_BUDGET_US)
+    struct {
+        int64_t slow_us = 50*1000; // LLAMA_MOE_CACHE_SLOW_MS
+        int64_t n_fast  = 100;
+        int64_t idle_us = 600ll*1000*1000; // after this long without a graph the count starts again, as it does with the context
+        bool    allowed = false;           // llama_context_params::moe_cache_staged, or LLAMA_MOE_CACHE_STAGED=1 or 2
+        bool    always  = false;           // the device starts at once, slow copies do not matter, and small batches too (LLAMA_MOE_CACHE_STAGED=2)
+        int32_t fail_every    = 0; // for tests: the next staged copy after this many graphs times out (LLAMA_MOE_CACHE_FAIL_EVERY)
+        int32_t delay_us      = 0; // for tests: of each piece of a staged copy
+        int32_t host_delay_us = 0; // for tests: of each copy of the host
+    } stage_cfg;
+
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
         ggml_backend_t backend;
@@ -1034,6 +1065,29 @@ struct llama_moe_cache::impl {
 
         borrowed borrow;
         int64_t  n_fill = 0; // times the borrowed banks were filled
+
+        // the lookups within the graph get the experts in pageable memory through staging rows in pinned memory (see init_stage)
+        bool    stage_ok     = false;
+        int32_t stage_rows   = 0; // experts per lookup
+        size_t  stage_stride = 0;
+        size_t  stage_size   = 0;
+        const char * stage_off = nullptr; // why the device has no stage, if some experts are not in pinned memory
+        ggml_backend_buffer_ptr          stage_buf; // no buffer and no thread if the graphs are only measured
+        std::unique_ptr<llama_moe_stage> stage;
+        bool stage_begun = false; // for the graph whose inputs are being set
+
+        // the host looks up the layers that use the stage (see stage_cfg), does not change while a graph is built
+        bool    stage_paused = false;
+        bool    stage_failed = false; // the results of the last graph are invalid, until finish() tells the context
+        int64_t n_fast       = 0;     // graphs with lookups of the host since the last slow graph
+        int64_t t_host_us    = 0;     // of the copies of the host in this graph, per token
+        std::array<int64_t, 8> n_copy_ms = {}; // graphs by the time of their copies, see log_stats
+        bool    host_lookup  = false; // the host looked up a layer that uses the stage in this graph
+        int64_t t_graph_us   = 0;     // the last graph of the context was queued, 0 if none was
+        int64_t n_graphs[2]  = {};    // looked up by the host, by the device
+        int64_t n_slow       = 0;     // times that the host took over because of a slow graph
+        int64_t n_failed     = 0;
+        int64_t n_graphs_failed = 0;  // graphs looked up by the device until the last failure
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -1064,6 +1118,8 @@ struct llama_moe_cache::impl {
             ggml_tensor * decay    = nullptr; // F32 moe_cache_lru::device_tables
             ggml_tensor * carry    = nullptr; // I32 [n_layer] layer::cpu_acc, if the device leaves misses to the host part
             bool    ok         = false; // the device looks up and fills the cache within the graph
+            bool    staged     = false; // some of its layers use the stage of the device
+            int64_t max_tokens = 0;     // of a ubatch that does: max_in_graph, less if the stage has fewer rows
             bool    host_newer = true;  // the host changed the cache since the last upload
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
@@ -1079,6 +1135,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        bool    staged = false;             // the lookups within the graph get its experts through the stage of the device
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
     };
@@ -1108,6 +1165,7 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+    std::vector<llama_moe_stage::stats> stats_stage; // of each device with a stage, set when the threads are done
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1208,6 +1266,9 @@ struct llama_moe_cache::impl {
         std::vector<device_banks> devs;
     };
 
+    bool lookup_on     = false; // the lookups within the graph are not turned off
+    bool lookup_logged = false;
+
     bool warmup_done = false; // set once, so re-reserves do not refill the cache
 
     uint32_t borrow_n_tokens = 0; // the graphs of ubatches up to this size keep the banks
@@ -1217,9 +1278,10 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool staged) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
+        stage_cfg.allowed = staged;
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1620,6 +1682,7 @@ struct llama_moe_cache::impl {
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
                 if (direct_io) {
+                    LLAMA_LOG_WARN("%s: slower mode: missing experts are read from the disk with direct I/O, not from RAM\n", __func__);
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
                         if (d.host_bytes > 0) {
@@ -1643,6 +1706,7 @@ struct llama_moe_cache::impl {
             }
             init_dev((int32_t) ig, no_alloc);
         }
+        lookup_on = in_graph;
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
@@ -1718,6 +1782,17 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             download(g);
         }
+        for (device & d : devices) {
+            if (d.stage) {
+                // a kernel may wait for the thread of the stage
+                if (d.stage->used()) {
+                    ggml_backend_synchronize(d.backend);
+                }
+                d.stage->end();
+                stats_stage.push_back(d.stage->get_stats());
+                d.stage.reset();
+            }
+        }
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
             hp.threadpool_free(hp.threadpool);
@@ -1733,9 +1808,11 @@ struct llama_moe_cache::impl {
     // the slots of the cached experts (-1 for the others) and the slots of the copied experts (-1 for the others)
     // share: once the cache is full, the device leaves the CPU share of the misses to the host as moe_cache_lru::plan does: they get zero slots,
     //        are in neither of the two planes of slots, and one more plane has these experts, -1 for the others
-    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false) const {
+    // staged: the device also asks the thread of the stage for the experts to copy, the first element of one more plane is the ticket
+    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false, bool staged = false) const {
+        GGML_ASSERT(!share || !staged);
         ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay, g.dev.carry };
-        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), share ? 5 : 4, 1, 1, args, share ? 8 : 7, nullptr, 1,
+        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), share || staged ? 5 : 4, 1, 1, args, share ? 8 : 7, nullptr, 1,
             const_cast<char *>("ggml_internal_cache_assign"));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
@@ -1744,7 +1821,16 @@ struct llama_moe_cache::impl {
             res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) cpu_share_q;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
         }
+        if (staged) {
+            const device & d = devices[g.id];
+            set_param_address(res, 5, d.stage ? d.stage->get_stage() : nullptr);
+        }
         return res;
+    }
+
+    static void set_param_address(ggml_tensor * op, int i, const void * ptr) {
+        const int64_t addr = (intptr_t) ptr;
+        memcpy(&op->op_params[GGML_INTERNAL_OP_PARAMS + i], &addr, sizeof(addr));
     }
 
     // the device copies the misses left to the host, the selected experts and the input of the experts to the host memory, then calls serve() for p
@@ -1855,7 +1941,7 @@ struct llama_moe_cache::impl {
         return std::max(1, n_tokens > 1 ? cparams.n_threads_batch : cparams.n_threads);
     }
 
-    // true if these threads leave CPUs to the device backend, which spins on one of its threads while it waits for serve():
+    // true if these threads leave CPUs to the device backend, which spins on one of its threads while it waits for serve(), or to the thread of a stage:
     // with all the CPUs in use by the threads of the context, that thread would slow them down a lot
     static bool host_threads_spare(const llama_cparams & cparams, int64_t n_tokens) {
         return host_threads(cparams, n_tokens) + 2 <= (int32_t) std::thread::hardware_concurrency();
@@ -2037,6 +2123,152 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // the device waits for the experts that a staged build_assign asked for and copies them to the banks of the layer, in the order of its experts
+    // the result is assign, in place, as with build_fill
+    ggml_tensor * build_fill_staged(ggml_context * ctx, int32_t il, ggml_tensor * assign, std::vector<ggml_tensor *> banks) const {
+        const device & d = devices[groups[layers[il].ig].id];
+        ggml_tensor * res = ggml_custom_inplace(ctx, assign, banks.data(), (int) banks.size(), nullptr, 1, const_cast<char *>("ggml_internal_cache_fill_staged"));
+        set_param_address(res, 0, d.stage ? d.stage->get_rows() : nullptr);
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = (int32_t) d.stage_stride;
+        set_param_address(res, 5, d.stage ? d.stage->get_stage() : nullptr);
+        return res;
+    }
+
+    // the device reads the host experts w at their address: they are in its pinned host buffer, or mmap'd memory pinned here at load
+    bool is_pinned(const ggml_tensor * w, ggml_backend_buffer_type_t buft_host) const {
+        return ggml_backend_buffer_get_type(w->buffer) == buft_host || pins.has(w);
+    }
+
+    // one line per device that says where its layers are looked up during generation, once, after borrowing
+    void log_lookup(const llama_cparams & cparams) {
+        if (lookup_logged) {
+            return;
+        }
+        lookup_logged = true;
+        for (size_t id = 0; id < devices.size(); ++id) {
+            log_lookup((int32_t) id, cparams);
+        }
+    }
+
+    void log_lookup(int32_t id, const llama_cparams & cparams) const {
+        const bool spare = host_threads_spare(cparams, 1);
+        size_t n_layers = 0;
+        size_t n_dev    = 0;
+        size_t n_staged = 0;
+        bool   no_cpu   = false; // see lookup_in_graph
+        for (const group & g : groups) {
+            if (g.id != id || g.n_slots == 0) {
+                continue;
+            }
+            n_layers += g.layers.size();
+            if (g.dev.staged && !spare) {
+                no_cpu = true;
+                continue;
+            }
+            n_dev    += g.dev.ok ? g.layers.size() : 0;
+            n_staged += g.dev.ok ? std::count_if(g.layers.begin(), g.layers.end(), [&](int32_t il) { return layers[il].staged; }) : 0;
+        }
+        if (n_layers == 0) {
+            return;
+        }
+        const char * name = ggml_backend_buft_name(devices[id].buft);
+        if (n_dev == n_layers) {
+            LLAMA_LOG_INFO("%s: %s: MoE cache lookup of %zu layers: on the device, staged copies for %zu layers\n", __func__, name, n_layers, n_staged);
+        } else {
+            // a warning if other arguments or more free RAM would help
+            const bool warn = no_cpu || (stage_cfg.allowed && lookup_on && reader != nullptr);
+            llama_log_internal(warn ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO, "%s: %s: %sMoE cache lookup of %zu layers: on the host for %zu of them (%s)\n", __func__, name,
+                warn ? "slower mode: " : "", n_layers, n_layers - n_dev,
+                !lookup_on ? "turned off, or not supported with these arguments" :
+                no_cpu     ? "the threads leave fewer than 2 CPUs free" :
+                devices[id].stage_off != nullptr && !devices[id].stage_ok ? devices[id].stage_off : "not supported by the device");
+        }
+    }
+
+    // the staging rows and the thread of device id, once: the device cannot read some of the experts that it caches
+    // only if the application handles a failed graph. LLAMA_MOE_CACHE_STAGED=0 or 1 overrides that, 2: also with slow copies (see stage_cfg)
+    void init_stage(int32_t id, bool no_alloc) {
+        device & d = devices[id];
+        // the reader is for experts that do not fit in the page cache, the thread would read them one page fault at a time
+        if (d.stage_ok) {
+            return;
+        }
+        const char * env     = getenv("LLAMA_MOE_CACHE_STAGED");
+        const bool   env_set = env != nullptr && *env != '\0';
+        if (env_set) {
+            stage_cfg.allowed = atoi(env) != 0;
+            stage_cfg.always  = atoi(env) == 2;
+        }
+        if (const char * env_fail = getenv("LLAMA_MOE_CACHE_FAIL_EVERY"); env_fail != nullptr) {
+            stage_cfg.fail_every = atoi(env_fail);
+        }
+        if (const char * env_slow = getenv("LLAMA_MOE_CACHE_SLOW_MS"); env_slow != nullptr && atof(env_slow) > 0.0) {
+            stage_cfg.slow_us = (int64_t) (1000.0*atof(env_slow));
+        }
+        d.stage_off = !stage_cfg.allowed ? (env_set ? "LLAMA_MOE_CACHE_STAGED=0" : "the application does not support copies of experts that are not in pinned memory") :
+            n_zero > 0 ? "experts that are not in pinned memory are not staged with a CPU share of the misses" :
+            reader     ? "the RAM does not hold the experts, so they are read with direct I/O" : "the device cannot stage the experts";
+        if (!stage_cfg.allowed || n_zero > 0 || reader) {
+            return;
+        }
+        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
+
+        size_t  stride   = 0;
+        int32_t n_expert = 0;
+        for (const group & g : groups) {
+            if (g.id != id || g.n_slots == 0 || !g.host || g.ref.size() > GGML_CACHE_STAGE_MAX_BANKS) {
+                continue;
+            }
+            size_t size = 0;
+            for (const ggml_tensor * t : g.ref) {
+                size += llama_moe_stage::row_part(t->nb[2]);
+            }
+            stride   = std::max(stride, size);
+            n_expert = std::max(n_expert, (int32_t) g.ref[0]->ne[2]);
+        }
+        if (buft_host == nullptr || stride == 0 || stride > INT32_MAX) {
+            return;
+        }
+        const int32_t n_rows = (int32_t) std::min<int64_t>({ max_in_graph*n_expert_used, n_expert, GGML_CACHE_STAGE_MAX_ROWS });
+        const size_t  size   = llama_moe_stage::buffer_size(stride, n_rows);
+
+        if (!no_alloc) {
+            // without room for pinned memory this is a CPU buffer, which the ops do not support
+            d.stage_buf.reset(ggml_backend_buft_alloc_buffer(buft_host, size));
+            if (!d.stage_buf) {
+                return;
+            }
+            std::vector<llama_moe_stage::layer> sources(layers.size());
+            for (const group & g : groups) {
+                if (g.id != id || g.n_slots == 0 || !g.host || g.ref.size() > GGML_CACHE_STAGE_MAX_BANKS) {
+                    continue;
+                }
+                for (int32_t il : g.layers) {
+                    size_t offs = 0;
+                    for (const ggml_tensor * w : layers[il].experts) {
+                        sources[il].banks.push_back({ (const uint8_t *) w->data, w->nb[2], offs });
+                        offs += llama_moe_stage::row_part(w->nb[2]);
+                    }
+                    sources[il].n_expert = (int32_t) g.ref[0]->ne[2];
+                }
+            }
+            d.stage = std::make_unique<llama_moe_stage>(ggml_backend_buffer_get_base(d.stage_buf.get()), stride, n_rows, std::move(sources));
+        }
+        d.stage_rows   = n_rows;
+        d.stage_stride = stride;
+        d.stage_size   = size;
+        d.stage_ok     = true;
+    }
+
+    // the stage is not used by any group
+    void free_stage(int32_t id) {
+        device & d = devices[id];
+        d.stage.reset();
+        d.stage_buf.reset();
+        d.stage_ok   = false;
+        d.stage_size = 0;
+    }
+
     static ggml_context_ptr init_ctx(size_t n_tensors) {
         ggml_init_params params = {
             /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
@@ -2071,7 +2303,21 @@ struct llama_moe_cache::impl {
             g.dev.carry = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_layer);
             ggml_format_name(g.dev.carry, "moe_cache.%d.carry", ig);
         }
-        if (!supports_in_graph(g)) {
+        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[g.id].backend));
+        bool staged = false;
+        for (int32_t il : g.layers) {
+            layer & l = layers[il];
+            l.staged = !std::all_of(l.experts.begin(), l.experts.end(), [&](const ggml_tensor * w) { return is_pinned(w, buft_host); });
+            staged   = staged || l.staged;
+        }
+        const bool had_stage = devices[g.id].stage_ok;
+        if (staged) {
+            init_stage(g.id, no_alloc);
+        }
+        if ((staged && !devices[g.id].stage_ok) || !supports_in_graph(g)) {
+            if (!had_stage) {
+                free_stage(g.id);
+            }
             g.dev = {};
             return;
         }
@@ -2092,13 +2338,23 @@ struct llama_moe_cache::impl {
         if (g.n_slots < n_expert) {
             n_max = std::min<int64_t>(n_max, g.n_slots/n_expert_used);
         }
+        g.dev.staged     = staged;
+        g.dev.max_tokens = max_in_graph;
+        if (staged && d.stage_rows < n_expert) {
+            g.dev.max_tokens = std::min<int64_t>(max_in_graph, d.stage_rows/n_expert_used);
+        }
+        n_max = std::min(n_max, g.dev.max_tokens);
         LLAMA_LOG_INFO("%s: %zu layers: ubatches of up to %d tokens look up and fill the cache within the graph%s\n", __func__, g.layers.size(), (int) n_max,
             g.dev.carry != nullptr ? ", the CPU computes its share of the misses while the graph runs if the threads leave 2 CPUs free" : "");
+        if (staged) {
+            LLAMA_LOG_INFO("%s: %d of these layers are not in pinned memory: a thread copies their missing experts through %.2f MiB of pinned memory\n", __func__,
+                (int) std::count_if(g.layers.begin(), g.layers.end(), [&](int32_t il) { return layers[il].staged; }), d.stage_size/1024.0/1024.0);
+        }
     }
 
-    // true if the device of group g computes the lookup and reads the host experts of all its layers
+    // true if the device of group g computes the lookup and reads the host experts of all its layers, or gets them through its stage
     bool supports_in_graph(const group & g) const {
-        size_t n_tensors = 5;
+        size_t n_tensors = 6;
         for (int32_t il : g.layers) {
             n_tensors += layers[il].experts.size();
         }
@@ -2127,11 +2383,26 @@ struct llama_moe_cache::impl {
         if (g.dev.carry != nullptr && !ggml_backend_supports_op(backend, build_assign(ctx.get(), g, g.layers.front(), ids, true))) {
             return false;
         }
+        ggml_tensor * assign_staged = nullptr;
         for (int32_t il : g.layers) {
+            if (layers[il].staged) {
+                if (assign_staged == nullptr) {
+                    assign_staged = build_assign(ctx.get(), g, il, ids, false, true);
+                    if (!ggml_backend_supports_op(backend, assign_staged)) {
+                        return false;
+                    }
+                }
+                std::vector<ggml_tensor *> banks;
+                for (const ggml_tensor * w : layers[il].experts) {
+                    banks.push_back(find_binding(w, il)->cached);
+                }
+                if (!ggml_backend_supports_op(backend, build_fill_staged(ctx.get(), il, assign_staged, banks))) {
+                    return false;
+                }
+                continue;
+            }
             for (ggml_tensor * w : layers[il].experts) {
-                // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
-                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) ||
-                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
+                if (!is_pinned(w, buft_host) || !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
                 }
             }
@@ -2181,6 +2452,124 @@ struct llama_moe_cache::impl {
             g.dev.host_newer = false;
         }
         g.dev.dev_newer = true;
+    }
+
+    // before a graph with staged copies: one at a time, they share the time that the copies can take
+    void begin_stage(device & d) {
+        if (!d.stage || d.stage_begun) {
+            return;
+        }
+        GGML_ASSERT(!d.stage->is_active()); // see finish
+        const bool fail = stage_cfg.fail_every > 0 && d.n_graphs[1] + 1 >= d.n_graphs_failed + stage_cfg.fail_every;
+        d.stage->set_delay_us(fail ? 10*GGML_CACHE_STAGE_BUDGET_US : stage_cfg.delay_us);
+        d.stage->begin();
+        d.stage_begun = true;
+    }
+
+    // the device is done with the graph
+    void end_stage(device & d) {
+        d.stage->end();
+        if (d.stage->failed()) {
+            LLAMA_LOG_WARN("%s: the missing experts of the MoE cache did not get to the device within %d ms, the batch must be computed again\n", __func__, GGML_CACHE_STAGE_BUDGET_US/1000);
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                if (devices.data() + groups[ig].id == &d && groups[ig].dev.staged) {
+                    drop_last_used(groups[ig]);
+                }
+            }
+            d.stage->reset();
+            d.stage_failed = true;
+            d.n_failed++;
+            d.n_graphs_failed = d.n_graphs[1];
+            d.n_fast = 0;
+            return;
+        }
+        const int64_t t_us = d.stage->take_busy_us();
+        count_copies(d, t_us);
+        if (t_us > stage_cfg.slow_us && !stage_cfg.always) {
+            LLAMA_LOG_INFO("%s: the copies of missing experts took %.1f ms, the host looks up the cache\n", __func__, t_us/1000.0);
+            d.n_slow++;
+            d.n_fast = 0;
+        }
+    }
+
+    static constexpr int copy_ms[7] = { 2, 5, 10, 25, 50, 100, 200 };
+
+    static void count_copies(device & d, int64_t t_us) {
+        size_t i = 0;
+        while (i < std::size(copy_ms) && t_us > 1000ll*copy_ms[i]) {
+            i++;
+        }
+        d.n_copy_ms[i]++;
+    }
+
+    // after a failure: the experts that the last graph used may not have their data in their slots
+    void drop_last_used(group & g) {
+        download(g);
+        // a layer whose experts are used by several layers was looked up several times in the graph
+        const bool shared = std::any_of(layers.begin(), layers.end(), [&](const layer & l) {
+            const int32_t il = (int32_t) (&l - layers.data());
+            return l.phys_il >= 0 && l.phys_il != il && std::find(g.layers.begin(), g.layers.end(), l.phys_il) != g.layers.end();
+        });
+        if (shared) {
+            reset_group(g);
+        } else {
+            for (int32_t il : g.layers) {
+                g.lru.drop_last_used(il);
+            }
+        }
+        g.dev.host_newer = true;
+    }
+
+    // before the results of a graph are used, and before the next graph: false if they are invalid
+    // the memory of the context has wrong data then, and a recurrent state that was updated in place is lost: the graph cannot just be computed again
+    bool finish() {
+        bool ok = true;
+        for (device & d : devices) {
+            if (d.stage && d.stage->is_active()) {
+                ggml_backend_synchronize(d.backend);
+                end_stage(d);
+            }
+            ok = ok && !d.stage_failed;
+            d.stage_failed = false;
+        }
+        return ok;
+    }
+
+    // before a graph is reused or built: the side that looks up the layers that use a stage
+    void prepare() {
+        const int64_t now = ggml_time_us();
+        for (device & d : devices) {
+            if (!d.stage) {
+                continue;
+            }
+            if (d.t_graph_us == 0 && stage_cfg.always) {
+                d.n_fast = stage_cfg.n_fast;
+            } else if (now - d.t_graph_us > stage_cfg.idle_us && !stage_cfg.always) {
+                d.n_fast = 0;
+            }
+            const bool paused = d.n_fast < stage_cfg.n_fast;
+            if (!paused && d.stage_paused) {
+                LLAMA_LOG_INFO("%s: the copies of missing experts were fast in %lld graphs, the device looks up the cache\n", __func__, (long long) d.n_fast);
+            }
+            d.stage_paused = paused;
+        }
+    }
+
+    // a graph was queued
+    void computed() {
+        const int64_t now = ggml_time_us();
+        for (device & d : devices) {
+            d.n_graphs[0] += d.host_lookup;
+            d.n_graphs[1] += d.stage_begun;
+            if (d.host_lookup) {
+                count_copies(d, d.t_host_us);
+                d.n_fast = d.t_host_us > stage_cfg.slow_us ? 0 : d.n_fast + 1;
+            }
+            d.host_lookup = false;
+            d.t_host_us   = 0;
+            d.stage_begun = false;
+            d.t_graph_us  = now;
+        }
     }
 
     // copy the state of the cache of group g from the device to the host, if the device changed it
@@ -2257,14 +2646,20 @@ struct llama_moe_cache::impl {
             GGML_UNUSED(ubatch);
             if (in_graph) {
                 cache->upload(cache->groups[ig]);
+                if (cache->groups[ig].dev.staged) {
+                    cache->begin_stage(cache->devices[cache->groups[ig].id]);
+                }
             } else {
                 cache->download(cache->groups[ig]);
             }
         }
 
         bool can_reuse(const llm_graph_params & params) override {
-            // the side of a group with a host part depends on the threads of the context (see lookup_in_graph)
-            if (cache->groups[ig].dev.carry != nullptr) {
+            if (cache->groups[ig].dev.staged && cache->devices[cache->groups[ig].id].stage_paused != paused) {
+                return false;
+            }
+            // the side of a group with a host part or a stage depends on the threads of the context (see lookup_in_graph)
+            if (cache->groups[ig].dev.carry != nullptr || cache->groups[ig].dev.staged) {
                 cache->hp.n_threads_next.store(host_threads(params.cparams, params.ubatch.n_tokens));
                 return host_threads_spare(params.cparams, params.ubatch.n_tokens) == spare;
             }
@@ -2275,6 +2670,7 @@ struct llama_moe_cache::impl {
         int32_t ig;
         bool in_graph;
         bool spare = false; // host_threads_spare when the graph was built
+        bool paused = false; // device::stage_paused when the graph was built
     };
 
     // true if the graph g looks up the experts of the layers of group ig within the graph
@@ -2284,9 +2680,12 @@ struct llama_moe_cache::impl {
     bool lookup_in_graph(const llm_graph_context & g, int32_t ig) const {
         const group & grp = groups[ig];
         const int64_t n_tokens = g.ubatch.n_tokens;
-        return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
+        return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= grp.dev.max_tokens &&
             std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots && (!is_borrowed(ig) || build_has_banks(grp.id)) &&
-            (grp.dev.carry == nullptr || host_threads_spare(g.cparams, n_tokens));
+            ((grp.dev.carry == nullptr && !grp.dev.staged) || host_threads_spare(g.cparams, n_tokens)) &&
+            // small batches have several times the misses of one token
+            // the optimizer cannot handle a failed graph
+            !(grp.dev.staged && (g.cparams.training || devices[grp.id].stage_paused || (n_tokens > 1 && !stage_cfg.always)));
     }
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
@@ -2525,6 +2924,7 @@ struct llama_moe_cache::impl {
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        const int64_t t_start = ggml_time_us();
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
@@ -2562,6 +2962,15 @@ struct llama_moe_cache::impl {
         if (!uploads.empty()) {
             reader->upload(backend, uploads);
             uploads.clear();
+        }
+
+        if (g.dev.staged) {
+            if (stage_cfg.host_delay_us > 0 && !fills.empty()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(stage_cfg.host_delay_us));
+            }
+            // the pages of pageable memory are read before the uploads return
+            devices[g.id].host_lookup = true;
+            devices[g.id].t_host_us  += (ggml_time_us() - t_start)/n_tokens; // the device looks up one token at a time
         }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
@@ -2984,7 +3393,22 @@ struct llama_moe_cache::impl {
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
+        for (const auto & st : stats_stage) {
+            LLAMA_LOG_INFO("llama_moe_cache: staged copies: %zu experts in %zu requests, %.2f MiB in %.2f ms (%.2f GiB/s), the longest request took %.2f ms\n",
+                st.n_experts, st.n_requests, st.n_bytes/1024.0/1024.0, st.t_copy_us/1000.0,
+                st.t_copy_us > 0 ? st.n_bytes/1024.0/1024.0/1024.0/(st.t_copy_us/1e6) : 0.0, st.t_max_us/1000.0);
+        }
         for (const device & d : devices) {
+            if (d.stage_ok) {
+                LLAMA_LOG_INFO("llama_moe_cache: staged lookups: %lld graphs on the device, %lld on the host, %lld times to the host after a slow graph (more than %.1f ms), %lld timeouts\n",
+                    (long long) d.n_graphs[1], (long long) d.n_graphs[0], (long long) d.n_slow, stage_cfg.slow_us/1000.0, (long long) d.n_failed);
+                std::string hist;
+                for (size_t i = 0; i < d.n_copy_ms.size(); ++i) {
+                    hist += i < std::size(copy_ms) ? format("%s<= %d ms: %lld", i == 0 ? "" : ", ", copy_ms[i], (long long) d.n_copy_ms[i]) :
+                        format(", more: %lld", (long long) d.n_copy_ms[i]);
+                }
+                LLAMA_LOG_INFO("llama_moe_cache: graphs by the time of their copies of missing experts per token: %s\n", hist.c_str());
+            }
             if (d.borrow.ig >= 0) {
                 LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
                     groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
@@ -2993,8 +3417,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool staged) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, staged)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -3057,7 +3481,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
         auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
-        input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
+        input->spare  = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
+        input->paused = pimpl->devices[pimpl->groups[ig].id].stage_paused;
         g.res->add_input(std::move(input));
     }
 
@@ -3106,7 +3531,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // looped layers share the cache entries of the layer that owns their experts
         const int32_t key_il = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
         // the device looks up the slots and copies the missing experts from host memory: no split, the host does not read the selected experts
-        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share);
+        // experts in pageable memory are first copied to pinned memory, by a thread that the lookup asks for them
+        const bool staged = pimpl->layers[key_il].staged;
+        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share, staged);
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return skip();
         }
@@ -3114,9 +3541,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.cb(assign, "ffn_moe_slots", il);
 
         // the copies, each passes the lookup on: a matmul that takes its slots from the last one follows them all
+        // a staged copy does this for all the banks of the layer
         ggml_tensor * filled = assign;
+        if (staged) {
+            std::vector<ggml_tensor *> banks;
+            for (const ggml_tensor * w : pimpl->layers[key_il].experts) {
+                banks.push_back(pimpl->get_experts(w, il));
+            }
+            filled = pimpl->build_fill_staged(ctx0, key_il, assign, banks);
+            ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
+        }
         for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-            if (w == nullptr) {
+            if (w == nullptr || staged) {
                 continue;
             }
             filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled);
@@ -3137,7 +3573,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        // one pass after a staged copy: almost all the experts are cached, so the matmuls of a second pass cost more than they save
+        const bool two_pass = !staged && !layer.biases && g.loras->empty();
 
         llama_moe_cache_lookup res;
         res.il    = il;
@@ -3266,6 +3703,22 @@ void llama_moe_cache::warmup() {
     pimpl->warmup();
 }
 
+void llama_moe_cache::log_lookup(const llama_cparams & cparams) {
+    pimpl->log_lookup(cparams);
+}
+
+void llama_moe_cache::prepare() {
+    pimpl->prepare();
+}
+
+void llama_moe_cache::computed() {
+    pimpl->computed();
+}
+
+bool llama_moe_cache::finish() {
+    return pimpl->finish();
+}
+
 uint32_t llama_moe_cache::borrow_n_tokens() const {
     return pimpl->borrow_n_tokens;
 }
@@ -3318,8 +3771,19 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
             res.n_layers = (int32_t) pimpl->groups[d.borrow.ig].layers.size();
         }
         res.n_fill = d.n_fill;
+        if (d.stage) {
+            res.n_staged = (int64_t) d.stage->get_stats().n_experts;
+        }
+        res.stage_paused = d.stage_paused;
     }
     return res;
+}
+
+void llama_moe_cache::test_stage(const llama_test_moe_cache_stage_params & params) {
+    pimpl->stage_cfg.delay_us      = params.delay_us;
+    pimpl->stage_cfg.host_delay_us = params.host_delay_us;
+    pimpl->stage_cfg.n_fast        = params.n_fast;
+    pimpl->stage_cfg.idle_us       = params.idle_us;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
@@ -3334,6 +3798,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->hp.buf) {
         res[ggml_backend_buffer_get_type(pimpl->hp.buf.get())] += pimpl->hp.size;
+    }
+    for (const auto & d : pimpl->devices) {
+        if (d.stage_ok) {
+            res[ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend))] += d.stage_size;
+        }
     }
     if (pimpl->reader) {
         for (const auto & [backend, st] : pimpl->reader->stages) {

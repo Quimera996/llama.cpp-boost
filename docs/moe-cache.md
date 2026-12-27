@@ -72,5 +72,8 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 |---|---|---|
 | `LLAMA_MOE_CACHE_WARMUP` | on | `0`: do not fill the cache with whole layers, front to back, when the context is created |
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
+| `LLAMA_MOE_CACHE_STAGED` | on if the application sets `llama_context_params::moe_cache_staged` | whether the device also looks up experts that are not in pinned memory: a thread copies the missing ones to pinned memory. `1`: on in any application, also if it does not handle the return value -4; `0`: off, look up the cache on the host when some experts of a group of layers are not in pinned memory; `2`: on from the first graph, also for small batches and after slow copies |
+| `LLAMA_MOE_CACHE_SLOW_MS` | `50` | time per token of the copies of missing experts in one graph, above which the host looks up the experts that are not in pinned memory |
+| `LLAMA_MOE_CACHE_FAIL_EVERY` | unset | for tests: after this many graphs with staged copies the next copy times out |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
 | `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |

@@ -168,9 +168,22 @@ struct llama_test_moe_cache_borrow_info {
     int32_t  n_layers; // 0 if none
     uint32_t n_tokens; // the ubatches of up to this many tokens keep them
     int64_t  n_fill;   // times they were filled
+    int64_t  n_staged; // experts of all the layers that the device got through pinned memory (see llama_moe_stage)
+    bool     stage_paused; // the host looks up these layers for now (see llama_test_moe_cache_stage_params)
 };
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+// the lookups of experts that go through pinned memory: when the host does them instead (see stage_cfg in llama-moe-cache.cpp)
+// Useful for testing purposes.
+struct llama_test_moe_cache_stage_params {
+    int32_t delay_us;      // each piece of an expert that goes through pinned memory is copied this much later
+    int32_t host_delay_us; // each copy of the host takes this much longer
+    int64_t n_fast;
+    int64_t idle_us;
+};
+
+LLAMA_API void llama_test_set_moe_cache_stage(struct llama_context * ctx, llama_test_moe_cache_stage_params params);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 

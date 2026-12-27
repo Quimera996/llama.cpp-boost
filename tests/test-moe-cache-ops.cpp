@@ -1378,6 +1378,18 @@ static void set_borrow_tensor(ggml_tensor * t, void *) {
     set_tensor(t, data);
 }
 
+// the router is not biased to the same experts for all the tokens
+static void set_staged_tensor(ggml_tensor * t, void * user_data) {
+    if (t->type == GGML_TYPE_F16) {
+        // see mtp_f16 of staged_context
+        set_tensor(t, std::vector<ggml_fp16_t>(ggml_nelements(t), ggml_fp32_to_fp16(0.01f)));
+    } else if (strstr(t->name, "exp_probs_b") != nullptr) {
+        set_tensor(t, std::vector<float>(ggml_nelements(t), 0.0f));
+    } else {
+        set_borrow_tensor(t, user_data);
+    }
+}
+
 static gguf_context_ptr borrow_model_meta() {
     // four main MoE layers and one MTP layer
     gguf_context_ptr meta(gguf_init_empty());
@@ -1538,6 +1550,481 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     return TEST_OK;
 }
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value); // an empty value removes it
+#else
+    if (*value != '\0') {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// a LoRA of all the expert tensors of borrow_model_meta
+static bool write_expert_lora(const char * path) {
+    const int64_t n_embd = 128, n_ff = 192, n_expert = 64, n_rank = 4;
+    ggml_init_params params = { 32*ggml_tensor_overhead() + 32*1024*1024, nullptr, /* no_alloc */ false };
+    ggml_context_ptr ctx(ggml_init(params));
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str(gguf.get(), "general.type",         "adapter");
+    gguf_set_val_str(gguf.get(), "general.architecture", "deepseek2");
+    gguf_set_val_str(gguf.get(), "adapter.type",         "lora");
+    gguf_set_val_f32(gguf.get(), "adapter.lora.alpha",   4.0f);
+    std::default_random_engine rng(3);
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    for (int il = 1; il < 5; il++) {
+        // the gate and up projections are one tensor in a model without a file
+        for (const char * name : { "ffn_gate_up_exps", "ffn_down_exps" }) {
+            const bool down = strcmp(name, "ffn_down_exps") == 0;
+            const std::string base = "blk." + std::to_string(il) + "." + name + ".weight";
+            ggml_tensor * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, down ? n_ff : n_embd, n_rank, n_expert);
+            ggml_tensor * b = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_rank, down ? n_embd : 2*n_ff, n_expert);
+            ggml_set_name(a, (base + ".lora_a").c_str());
+            ggml_set_name(b, (base + ".lora_b").c_str());
+            for (ggml_tensor * t : { a, b }) {
+                for (int64_t i = 0; i < ggml_nelements(t); i++) {
+                    ((float *) t->data)[i] = dist(rng);
+                }
+                gguf_add_tensor(gguf.get(), t);
+            }
+        }
+    }
+    return gguf_write_to_file(gguf.get(), path, false);
+}
+
+// decode n tokens from position pos on and add their logits to logits
+static bool decode_staged(llama_context * ctx, int pos, uint32_t n, std::vector<std::vector<float>> & logits) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    common_batch batch(ctx);
+    for (uint32_t i = 0; i < n; ++i) {
+        const int idx = pos + (int) i;
+        batch.add((7*idx*idx + 3) % n_vocab, idx, 0, true);
+    }
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const float * out = llama_get_logits_ith(ctx, i);
+        logits.emplace_back(out, out + n_vocab);
+    }
+    return true;
+}
+
+static bool same_logits(const std::vector<std::vector<float>> & ref, const std::vector<std::vector<float>> & res, std::string & err) {
+    GGML_ASSERT(ref.size() == res.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        for (size_t j = 0; j < ref[i].size(); ++j) {
+            if (memcmp(&ref[i][j], &res[i][j], sizeof(float)) != 0) {
+                err = "logit " + std::to_string(j) + " at position " + std::to_string(i) + " is " + std::to_string(res[i][j]) + " instead of " + std::to_string(ref[i][j]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// a model with its experts in pageable memory: the lookups within the graph give the same bits as the lookups of the host
+static test_result test_staged_model(ggml_backend_dev_t dev, std::string & err, bool lora) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    mp.no_host               = true;
+    mp.load_mtp              = true;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_staged_tensor, nullptr, mp));
+    if (!model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    llama_adapter_lora * adapter = nullptr;
+    if (lora) {
+        const char * path = "test-moe-cache-ops-lora.gguf";
+        if (write_expert_lora(path)) {
+            adapter = llama_adapter_lora_init(model.get(), path); // freed with the model
+        }
+        std::remove(path);
+        if (adapter == nullptr) {
+            err = "failed to create the LoRA";
+            return TEST_FAIL;
+        }
+    }
+
+    // some ubatches are too large for the lookup within the graph, so the state of the cache moves between the device and the host
+    const uint32_t chunks[] = { 1, 1, 1, 8, 1, 3, 9, 1, 1, 40, 1, 5, 1, 1, 1, 1 };
+
+    // few slots, so that the layers evict the experts of each other, and all the experts
+    for (const size_t cache_size : { (size_t) 6144*1024, (size_t) 32*1024*1024 }) {
+        std::vector<std::vector<float>> logits[2];
+        for (const int staged : { 0, 1 }) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_threads       = 4;
+            cp.n_threads_batch = 4;
+            cp.n_ctx           = 256;
+            cp.n_ubatch        = 64;
+            cp.moe_cache_size  = cache_size;
+            set_env("LLAMA_MOE_CACHE_IN_GRAPH", staged ? "" : "0");
+            set_env("LLAMA_MOE_CACHE_WARMUP",   lora ? "0" : ""); // start with an empty cache
+            set_env("LLAMA_MOE_CACHE_STAGED",   staged ? "2" : ""); // from the first graph on
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            for (const char * name : { "LLAMA_MOE_CACHE_IN_GRAPH", "LLAMA_MOE_CACHE_WARMUP", "LLAMA_MOE_CACHE_STAGED" }) {
+                set_env(name, "");
+            }
+            if (!ctx) {
+                err = "failed to create context";
+                return TEST_FAIL;
+            }
+            if (adapter != nullptr) {
+                float scale = 1.0f;
+                llama_set_adapters_lora(ctx.get(), &adapter, 1, &scale);
+            }
+            int pos = 0;
+            for (const uint32_t n : chunks) {
+                if (!decode_staged(ctx.get(), pos, n, logits[staged])) {
+                    err = "failed to decode at position " + std::to_string(pos);
+                    return TEST_FAIL;
+                }
+                pos += n;
+            }
+            const int64_t n_staged = llama_test_get_moe_cache_borrow_info(ctx.get(), dev).n_staged;
+            if (staged && n_staged == 0) {
+                return staged_not_supported(dev, err);
+            }
+            if (!staged && n_staged != 0) {
+                err = "LLAMA_MOE_CACHE_IN_GRAPH=0 does not turn off the lookups within the graph";
+                return TEST_FAIL;
+            }
+
+            // the context is freed while the device computes and may wait for experts
+            common_batch batch(ctx.get());
+            batch.add(5, pos, 0, true);
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "failed to decode the last token";
+                return TEST_FAIL;
+            }
+        }
+        if (!same_logits(logits[0], logits[1], err)) {
+            err = "cache of " + std::to_string(cache_size/1024/1024) + " MiB: " + err;
+            return TEST_FAIL;
+        }
+    }
+    return TEST_OK;
+}
+
+// a model with its experts in pageable memory and a context with a MoE cache, for the tests of the time that the host looks up the cache
+struct staged_context {
+    gguf_context_ptr  meta = borrow_model_meta();
+    llama_model_ptr   model;
+    llama_context_ptr ctx;
+    ggml_backend_dev_t dev;
+    std::vector<std::vector<float>> logits;
+
+    // mtp_f16: the experts of the MTP layer, which the context does not run, have another type and so their own slots
+    bool load(ggml_backend_dev_t dev, bool mtp_f16 = false) {
+        this->dev = dev;
+        if (mtp_f16) {
+            ggml_context_ptr ctx_types = make_context(2);
+            for (const char * name : { "blk.5.ffn_gate_up_exps.weight", "blk.5.ffn_down_exps.weight" }) {
+                ggml_tensor * t = ggml_new_tensor_1d(ctx_types.get(), GGML_TYPE_F16, 1);
+                ggml_set_name(t, name);
+                gguf_add_tensor(meta.get(), t);
+            }
+        }
+        ggml_backend_dev_t devs[] = { dev, nullptr };
+        const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+        llama_model_params mp = llama_model_default_params();
+        mp.devices               = devs;
+        mp.tensor_buft_overrides = overrides;
+        mp.no_host               = true;
+        mp.load_mtp              = true;
+        model.reset(llama_model_init_from_user(meta.get(), set_staged_tensor, nullptr, mp));
+        return model != nullptr;
+    }
+
+    // staged: LLAMA_MOE_CACHE_STAGED, handled: the application says that it handles a failed graph
+    bool init(size_t cache_size, const char * staged, const char * warmup, bool handled = true, int32_t n_threads = 4) {
+        llama_context_params cp = llama_context_default_params();
+        cp.moe_cache_staged = handled;
+        cp.n_threads       = n_threads;
+        cp.n_threads_batch = 4;
+        cp.n_ctx           = 1024;
+        cp.n_ubatch        = 64;
+        cp.moe_cache_size  = cache_size;
+        set_env("LLAMA_MOE_CACHE_STAGED", staged);
+        set_env("LLAMA_MOE_CACHE_WARMUP", warmup);
+        ctx.reset();
+        ctx.reset(llama_init_from_model(model.get(), cp));
+        for (const char * name : { "LLAMA_MOE_CACHE_STAGED", "LLAMA_MOE_CACHE_WARMUP" }) {
+            set_env(name, "");
+        }
+        logits.clear();
+        return ctx != nullptr;
+    }
+
+    llama_test_moe_cache_borrow_info info() const {
+        return llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
+    }
+
+    bool decode() {
+        return decode_staged(ctx.get(), (int) logits.size(), 1, logits);
+    }
+
+    // decode until a missing expert is copied
+    bool decode_until_staged() {
+        const int64_t n = info().n_staged;
+        while (logits.size() < 900) {
+            if (!decode()) {
+                return false;
+            }
+            if (info().n_staged > n) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+static void sleep_us(int64_t t) {
+    std::this_thread::sleep_for(std::chrono::microseconds(t));
+}
+
+// decode one token. After a timeout, the state of the sequence from before it is restored and the token is decoded again
+static bool decode_recover(staged_context & sc, int & n_failed, std::string & err) {
+    std::vector<uint8_t> state(llama_state_seq_get_size(sc.ctx.get(), 0));
+    llama_state_seq_get_data(sc.ctx.get(), state.data(), state.size(), 0);
+    if (sc.decode()) {
+        return true;
+    }
+    n_failed++;
+    if (!sc.info().stage_paused && sc.info().n_staged == 0) {
+        err = "failed to decode without a staged copy";
+        return false;
+    }
+    llama_memory_seq_rm(llama_get_memory(sc.ctx.get()), 0, -1, -1);
+    if (!sc.logits.empty() && llama_state_seq_set_data(sc.ctx.get(), state.data(), state.size(), 0) == 0) {
+        err = "failed to restore the state";
+        return false;
+    }
+    // the host looks up the cache now
+    if (!sc.decode()) {
+        err = "failed to decode after a timeout";
+        return false;
+    }
+    return true;
+}
+
+// the missing experts do not get to the device in time, several times: llama_process fails, and with the memory from before the batch
+// the logits are those of a context without staged copies
+static test_result test_staged_timeout(ggml_backend_dev_t dev, std::string & err) {
+    staged_context sc;
+    if (!sc.load(dev) || !sc.init(6144*1024, "2", "")) {
+        err = "failed to create the context";
+        return TEST_FAIL;
+    }
+    const llama_test_moe_cache_stage_params fast = { 0,            0, 3, 3600ll*1000*1000 };
+    const llama_test_moe_cache_stage_params slow = { 5*1000*1000,  0, 3, 3600ll*1000*1000 };
+
+    llama_test_set_moe_cache_stage(sc.ctx.get(), fast);
+    if (!sc.decode_until_staged()) {
+        return staged_not_supported(dev, err);
+    }
+    int n_failed = 0;
+    for (int i = 0; i < 3; i++) {
+        llama_test_set_moe_cache_stage(sc.ctx.get(), slow);
+        while (n_failed == i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (sc.logits.size() > 900 || !decode_recover(sc, n_failed, err)) {
+                err = "timeout " + std::to_string(i) + ": " + (err.empty() ? "it does not happen" : err);
+                return TEST_FAIL;
+            }
+            if (n_failed > i) {
+                printf("  staged timeout %d at token %d: %d ms with the second try\n", i, (int) sc.logits.size(),
+                    (int) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+            }
+        }
+        llama_test_set_moe_cache_stage(sc.ctx.get(), fast);
+        // the second timeout comes as soon as the device looks up the cache again, the third one later
+        for (int k = 0; k < 30 && i > 0; k++) {
+            if (!sc.decode()) {
+                err = "failed to decode after timeout " + std::to_string(i);
+                return TEST_FAIL;
+            }
+        }
+    }
+
+    // a graph that is aborted after its inputs were set, if a part of it runs on the CPU: the next one works
+    bool abort_graph = true;
+    llama_set_abort_callback(sc.ctx.get(), [](void * data) { return *(bool *) data; }, &abort_graph);
+    const bool aborted = !sc.decode();
+    abort_graph = false;
+    printf("  staged, aborted graph: %s\n", aborted ? "tested" : "no part of the graph can be aborted");
+    for (int k = 0; k < 5; k++) {
+        if (!sc.decode()) {
+            err = "failed to decode after an aborted graph";
+            return TEST_FAIL;
+        }
+    }
+    llama_set_abort_callback(sc.ctx.get(), nullptr, nullptr);
+
+    const auto logits = std::move(sc.logits);
+    if (!sc.init(6144*1024, "0", "")) {
+        err = "failed to create the context without staged copies";
+        return TEST_FAIL;
+    }
+    while (sc.logits.size() < logits.size()) {
+        if (!sc.decode()) {
+            err = "failed to decode";
+            return TEST_FAIL;
+        }
+    }
+    return same_logits(sc.logits, logits, err) ? TEST_OK : TEST_FAIL;
+}
+
+// the device looks up the cache only after n_fast graphs of the host without a slow one, the host takes over at the first slow graph of the device
+static test_result test_staged_evidence(ggml_backend_dev_t dev, std::string & err) {
+    const int     n_fast  = 6;
+    const int64_t idle_us = 1000*1000;
+    const llama_test_moe_cache_stage_params fast      = { 0,       0,       n_fast, idle_us };
+    const llama_test_moe_cache_stage_params slow_host = { 0,       60*1000, 20,     idle_us }; // one copy is above the limit of 50 ms
+    const llama_test_moe_cache_stage_params slow_dev  = { 30*1000, 0,       n_fast, idle_us }; // so are the 2 pieces of one expert, 8 experts are within the time limit
+    const llama_test_moe_cache_stage_params some_dev  = { 2*1000,  0,       n_fast, idle_us }; // 8 experts are below it
+
+    staged_context sc;
+    if (!sc.load(dev) || !sc.init(6144*1024, "", "")) {
+        err = "failed to create the context";
+        return TEST_FAIL;
+    }
+    // decode until the device looks up the cache, after at least n_min graphs of the host
+    const auto wait_device = [&](const char * at, int n_min) {
+        int n = 0;
+        do {
+            if (!sc.decode() || ++n > 300) {
+                err = std::string(at) + ": the device does not look up the cache";
+                return false;
+            }
+        } while (sc.info().stage_paused);
+        if (n <= n_min) {
+            err = std::string(at) + ": the device looks up the cache after " + std::to_string(n) + " graphs";
+            return false;
+        }
+        return true;
+    };
+
+    // with the context
+    llama_test_set_moe_cache_stage(sc.ctx.get(), fast);
+    if (!sc.decode()) {
+        err = "failed to decode";
+        return TEST_FAIL;
+    }
+    if (!sc.info().stage_paused) {
+        return staged_not_supported(dev, err);
+    }
+    sleep_us(idle_us + 100*1000); // the count starts again
+    if (!wait_device("after an idle time", n_fast)) {
+        return TEST_FAIL;
+    }
+
+    // copies that take some time do not matter
+    llama_test_set_moe_cache_stage(sc.ctx.get(), some_dev);
+    if (!sc.decode_until_staged() || !sc.decode() || sc.info().stage_paused) {
+        err = "the host takes over after a copy of a few ms";
+        return TEST_FAIL;
+    }
+
+    // a slow graph of the device
+    llama_test_set_moe_cache_stage(sc.ctx.get(), slow_dev);
+    int64_t n_staged = sc.info().n_staged;
+    while (sc.info().n_staged == n_staged) {
+        if (sc.logits.size() > 900 || !sc.decode()) {
+            err = "no staged copy";
+            return TEST_FAIL;
+        }
+    }
+
+    n_staged = sc.info().n_staged;
+    if (!sc.decode() || !sc.info().stage_paused || sc.info().n_staged != n_staged) {
+        err = "the host does not take over after a slow copy";
+        return TEST_FAIL;
+    }
+    llama_test_set_moe_cache_stage(sc.ctx.get(), fast);
+    if (!wait_device("after a slow copy", n_fast - 1)) {
+        return TEST_FAIL;
+    }
+
+    // slow copies of the host: the count starts again at each of them, and some of the first tokens have a missing expert
+    sleep_us(idle_us + 100*1000);
+    llama_test_set_moe_cache_stage(sc.ctx.get(), slow_host);
+    if (!wait_device("with slow copies of the host", (int) slow_host.n_fast + 1)) {
+        return TEST_FAIL;
+    }
+
+    // without free CPUs for the thread that copies the experts the host looks up the cache, also when that changes later
+    const int32_t n_cpu = (int32_t) std::thread::hardware_concurrency();
+    llama_set_n_threads(sc.ctx.get(), n_cpu, n_cpu);
+    n_staged = sc.info().n_staged;
+    for (int i = 0; i < 30; i++) {
+        if (!sc.decode()) {
+            err = "failed to decode with all the CPUs";
+            return TEST_FAIL;
+        }
+    }
+    if (sc.info().n_staged != n_staged) {
+        err = "staged copies without free CPUs";
+        return TEST_FAIL;
+    }
+    llama_set_n_threads(sc.ctx.get(), 4, 4);
+    if (!sc.decode_until_staged()) {
+        err = "no staged copies after CPUs are free again";
+        return TEST_FAIL;
+    }
+
+    // small batches are looked up by the host
+    n_staged = sc.info().n_staged;
+    std::vector<std::vector<float>> logits;
+    if (!decode_staged(sc.ctx.get(), (int) sc.logits.size(), 8, logits) || sc.info().n_staged != n_staged) {
+        err = "a batch of 8 tokens is looked up by the device";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
+// an application that does not say that it handles a failed graph never gets one, and never staged copies
+static test_result test_staged_not_handled(ggml_backend_dev_t dev, std::string & err) {
+    staged_context sc;
+    if (!sc.load(dev)) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+    for (const bool handled : { true, false }) {
+        // each staged copy times out
+        set_env("LLAMA_MOE_CACHE_FAIL_EVERY", "1");
+        const bool ok = sc.init(6144*1024, "", "", handled);
+        set_env("LLAMA_MOE_CACHE_FAIL_EVERY", "");
+        if (!ok) {
+            err = "failed to create the context";
+            return TEST_FAIL;
+        }
+        llama_test_set_moe_cache_stage(sc.ctx.get(), { 0, 0, 3, 3600ll*1000*1000 });
+        int n_failed = 0;
+        for (int i = 0; i < 100 && n_failed == 0; i++) {
+            n_failed += !sc.decode();
+        }
+        if (handled && n_failed == 0) {
+            err = "no staged copy timed out";
+            return staged_not_supported(dev, err);
+        }
+        if (!handled && (n_failed != 0 || sc.info().n_staged != 0)) {
+            err = "staged copies in an application that does not handle a failed graph";
+            return TEST_FAIL;
+        }
+    }
+    return TEST_OK;
+}
+
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -1575,6 +2062,24 @@ static test_case staged_slow_case(int n_layer, int n_miss, int delay_ms) {
     const std::string name = "staged, slow: n_layer=" + std::to_string(n_layer) + ", n_miss=" + std::to_string(n_miss) + ", delay_ms=" + std::to_string(delay_ms);
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
         return test_staged_slow(backend, dev, err, n_layer, n_miss, delay_ms);
+    } };
+}
+
+static test_case staged_timeout_case() {
+    return { "staged model, timeouts", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_staged_timeout(dev, err);
+    } };
+}
+
+static test_case staged_evidence_case() {
+    return { "staged model, slow and fast copies", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_staged_evidence(dev, err);
+    } };
+}
+
+static test_case staged_model_case(bool lora) {
+    return { std::string("staged model") + (lora ? ", LoRA" : ""), [=](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_staged_model(dev, err, lora);
     } };
 }
 
@@ -1681,6 +2186,15 @@ int main(void) {
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
             tests.push_back(borrow_case());
+        }
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            tests.push_back(staged_model_case(false));
+            tests.push_back(staged_model_case(true));
+            tests.push_back(staged_timeout_case());
+            tests.push_back(staged_evidence_case());
+            tests.push_back({ "staged model, failures not handled", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+                return test_staged_not_handled(dev, err);
+            } });
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));

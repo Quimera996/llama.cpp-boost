@@ -409,6 +409,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        bool   moe_cache_staged;    // the application handles the return value -4 of llama_process: the device may copy experts that are not in pinned memory within the graph [EXPERIMENTAL]
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]
@@ -1008,7 +1009,7 @@ extern "C" {
     // For encode-decoder contexts, processes the batch using the encoder.
     // Can store the encoder output internally for later use by the decoder's cross-attention layers.
     //   0 - success
-    // < 0 - error. the memory state is restored to the state before this call
+    // < 0 - error. the memory state is restored to the state before this call, except for -4 (see llama_decode)
     DEPRECATED(LLAMA_API int32_t llama_encode(
             struct llama_context * ctx,
               struct llama_batch   batch),
@@ -1025,7 +1026,10 @@ extern "C" {
     //    1 - could not find a KV slot for the batch (try reducing the size of the batch or increase the context)
     //    2 - aborted     (processed ubatches will remain in the context's memory)
     //   -1 - invalid input batch
-    // < -1 - fatal error (processed ubatches will remain in the context's memory)
+    //   -4 - only with llama_context_params::moe_cache_staged: experts did not get to the MoE cache in time (slow disk)
+    //        the memory of the sequences of the batch has wrong data, also for the ubatches before the failed one
+    //        restore a state from before the batch or clear these sequences, then the batch can be processed again
+    // other values < -1 - fatal error (processed ubatches will remain in the context's memory)
     DEPRECATED(LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,
               struct llama_batch   batch),
