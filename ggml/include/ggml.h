@@ -2316,6 +2316,8 @@ extern "C" {
     //   k_pos: [n_kv,    1 or ne3] I32, position of each K/V cell, negative = no bias
     //   q_pos: [n_batch, 1 or ne3] I32, position of each query
     //   rel_dist = q_pos[q_idx] - k_pos[kv_idx] replaces the cell distance; the mask still separates sequences
+    // k_pos NULL with a q_pos: the cells are the positions, but the queries are not at the last cells (a K/V view padded
+    //   past the sequence): rel_dist = q_pos[q_idx] - kv_idx
     GGML_API void ggml_flash_attn_ext_banded_set_pos(
             struct ggml_tensor * a,
             struct ggml_tensor * k_pos,
@@ -2324,6 +2326,9 @@ extern "C" {
     // causal banded attention without a mask: a cell is visible to a query iff its distance (the cell distance, or
     //   q_pos - k_pos with the positions, -1 for an empty cell) is >= 0; the op must have no mask. This is the causal
     //   mask of one sequence whose cells are its positions, or, with the positions, of a cache that holds one sequence
+    // with q_pos and no k_pos the distance is q_pos[q_idx] - kv_idx: the cells after the query's cell are hidden, all others
+    //   are visible. The op cannot know an empty cell, or one of another sequence, before the query, and would attend to it:
+    //   the caller must guarantee that every cell in [0, q_pos] holds the position of its index
     GGML_API void ggml_flash_attn_ext_banded_set_causal(
             struct ggml_tensor * a,
             bool                 causal);

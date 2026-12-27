@@ -235,6 +235,9 @@ llama_build_and_test(test-sampler-dist-vec.cpp  LABEL behavior)
 llama_test(test-sampler-dist-vec  NAME test-sampler-dist-vec-off  LABEL behavior)
 set_property(TEST test-sampler-dist-vec-off PROPERTY ENVIRONMENT "LLAMA_SAMPLER_DISABLE_VEC_DIST=1")
 
+# the counters of llama_kv_cells against a scan of the cells; a header only, so it is also built against the Windows DLL
+llama_build_and_test(test-kv-cells.cpp  LABEL behavior  LINK llama)
+
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)

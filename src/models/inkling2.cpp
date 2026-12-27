@@ -42,8 +42,8 @@ static constexpr int64_t n_dense_copy_max = int64_t(32) << 20;
 // q4_0 K and V: a decode step over at least this many cells takes the banded attention in the full-attention layers on
 // CUDA. Dense FA reads q4_0 in place, but with one block per Q head: each K/V row is read and unpacked once per Q head
 // of its GQA group (3 times for Inkling 2 Mini). The banded decode kernel reads it once per group. The banded path has
-// two more kernels per layer (the row gather of the shifted bias, the merge of the chunks) and was about 30% slower at
-// short context (unslothai/llama.cpp#386), so short chats stay dense. At 32K cells its op time was lower with a
+// one more kernel per layer, the merge of the chunks (with LLAMA_KV_QPOS_DISABLE also the row gather of the shifted
+// bias), and was about 30% slower at short context (unslothai/llama.cpp#386), so short chats stay dense. At 32K cells its op time was lower with a
 // quantized cache (B200, q8_0: 56 us against 87 us, unslothai/llama.cpp commit 566ef55ac); q4_0 was not measured there.
 // LLAMA_INKLING_BANDED_Q4_MIN_KV overrides the cells: 0 for every length, negative for never
 static constexpr int64_t n_kv_banded_q4_min = 32768;
@@ -646,6 +646,8 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     ggml_flash_attn_ext_add_sinks(op, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, nh, 1, 1));
     if (inp->self_k_pos[swa]) {
         ggml_flash_attn_ext_banded_set_pos(op, ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1), ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1));
+    } else if (!swa && inp->banded_q_pos) {
+        ggml_flash_attn_ext_banded_set_pos(op, nullptr, ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1));
     }
     ggml_prec_set_acc(op, GGML_PREC_F32);
     const bool ok = ggml_backend_dev_supports_op(dev, op);
@@ -724,7 +726,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     inp->banded_causal_ok = causal_ok;
     // the cells of each cache and whether they take the positions, the decision can_reuse() repeats
     bool use_pos[2];
-    inp->get_n_kv_banded(attn->mctx, ubatch, inp->n_kv_banded, use_pos);
+    inp->get_n_kv_banded(attn->mctx, ubatch, inp->n_kv_banded, use_pos, inp->banded_q_pos);
     for (int i = 0; i < 2; ++i) {
         if (use_pos[i]) {
             k_pos(i);
@@ -732,7 +734,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     }
     // the band of a padded span is shifted by the padding; with the positions the distances need no shift
     for (int i = 0; i < 2 && inp->banded_pad; ++i) {
-        if (inp->n_kv_banded[i] > 0 && !inp->self_k_pos[i]) {
+        if (inp->n_kv_banded[i] > 0 && !inp->self_k_pos[i] && !(i == 0 && inp->banded_q_pos)) {
             ggml_tensor *& shift = inp->self_rel_shift[i];
             shift = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (i ? hparams.n_swa : hparams.n_relative_extent) + inp->n_rel_pad);
             ggml_set_input(shift);
@@ -745,14 +747,19 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     // tokens, on the host and on the device). Without the positions the distance is a cell difference, which hides
     // nothing before the sequence: it must start at cell 0 (n_kv_banded is then pos_max + 1, the cells before a later
     // start are masked by the mask path); padded spans without the positions measure the distance from the padded tail
-    // and keep the mask
+    // and keep the mask, unless they have the position of the query
     banded_causal = causal_ok && inp->n_kv_banded[0] > 0 &&
-        (inp->self_k_pos[0] || (!inp->banded_pad && ubatch.pos != nullptr &&
+        (inp->self_k_pos[0] || inp->banded_q_pos || (!inp->banded_pad && ubatch.pos != nullptr &&
             inp->n_kv_banded[0] == (uint32_t) ubatch.pos[n_tokens - 1] + 1));
 
     ggml_tensor * inp_pos = build_inp_pos();
     // the query positions of the banded attention
     q_pos_banded = ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
+    if (inp->banded_q_pos) {
+        // the input itself, which the device gets for tau anyway: a view of it would be a second copy
+        GGML_ASSERT(inp_pos->ne[0] == n_tokens);
+        q_pos_banded = inp_pos;
+    }
     inp_out_ids = build_inp_out_ids();
 
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
@@ -992,6 +999,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));
             if (inp->self_k_pos[is_swa]) {
                 ggml_flash_attn_ext_banded_set_pos(cur, inp->self_k_pos[is_swa], q_pos_banded);
+            } else if (!is_swa && inp->banded_q_pos) {
+                // the cells are the positions: the kernel masks the cells after the query and finds the band by itself, for
+                // the padded n_kv, so the graph is reused and has no input as long as the chat
+                GGML_ASSERT(causal);
+                ggml_flash_attn_ext_banded_set_pos(cur, nullptr, q_pos_banded);
             }
             if (causal) {
                 ggml_flash_attn_ext_banded_set_causal(cur, true);

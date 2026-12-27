@@ -859,14 +859,19 @@ public:
     int banded_pos = 0;
     // the graph may take the causal attention without a mask (one sequence, causal, CUDA or CPU layers)
     bool banded_causal_ok = false;
+    // a decode step over the full-attention cache whose cells are the positions (llama_kv_cache::get_cells_are_pos): the banded
+    // attention gets the query position and nothing else that depends on the cells, neither the mask, nor the shift table,
+    // nor the positions of the cells
+    bool banded_q_pos = false;
 
     // cells of the banded attention of one cache for this memory context and ubatch, and whether it takes the positions
     uint32_t get_n_kv_banded(const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const;
 
     // [base, swa] cells of the banded attention a graph built for this memory context and ubatch takes, and whether it
-    // takes the positions: the graph build and can_reuse() take the same decision
+    // takes the positions, or only those of the queries (q_pos, see banded_q_pos): the graph build and can_reuse() take the
+    // same decision
     void get_n_kv_banded(const llama_kv_cache_iswa_context * kv, const llama_ubatch & ubatch,
-            uint32_t (&n)[2], bool (&use_pos)[2]) const;
+            uint32_t (&n)[2], bool (&use_pos)[2], bool & q_pos) const;
 
     const uint32_t extent;
     const uint32_t extent_swa;

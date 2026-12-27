@@ -91,6 +91,7 @@ public:
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            seq_n_at_pos[s] = 0;
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
     }
@@ -442,6 +443,15 @@ public:
         return seq_pos[seq_id].size();
     }
 
+    // number of cells that contain seq_id and whose index is their position. If it is seq_pos_max() + 1, the cells
+    // [0, seq_pos_max()] hold the sequence in the order of its positions
+    uint32_t seq_n_cells_at_pos(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        return seq_n_at_pos[seq_id];
+    }
+
     // number of cells that contain seq_id at a position >= p_min
     uint32_t seq_n_cells(llama_seq_id seq_id, llama_pos p_min) const {
         assert(seq_id >= 0);
@@ -658,18 +668,27 @@ private:
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
 
-    // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
+    // see seq_n_cells_at_pos(), kept with seq_pos: a cell must leave seq_pos before its position changes
+    uint32_t seq_n_at_pos[LLAMA_MAX_SEQ] = {};
+
+    // helper functions for updating `seq_pos`, `seq_bits` and `seq_n_at_pos`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
         const auto n = seq_pos[s].erase({ pos[i], i });
         assert(n == 1);
-        GGML_UNUSED(n);
+
+        // n: a pair that was not there was not counted either
+        if (n == 1 && pos[i] == (llama_pos) i) {
+            seq_n_at_pos[s]--;
+        }
 
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        if (seq_pos[s].insert({ pos[i], i }).second && pos[i] == (llama_pos) i) {
+            seq_n_at_pos[s]++;
+        }
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);

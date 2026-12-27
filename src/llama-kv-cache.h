@@ -198,6 +198,11 @@ public:
     // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
     uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
 
+    // whether cell p holds position p for all positions up to the last token of the ubatch, the only sequence of the ubatch,
+    // and the sequence has no other cells: then the position of a query alone gives the distance to every cell and the causal
+    // mask, for a cache that holds no other sequence. Always false with LLAMA_KV_QPOS_DISABLE=1
+    bool get_cells_are_pos(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -265,6 +270,10 @@ public:
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
+    // LLAMA_KV_QPOS_CHECK=1: for a graph that gets only the query position of each token (get_cells_are_pos), fill the full
+    // mask and distances of the ubatch and abort if a cell of them is not what the query position gives
+    void check_cells_are_pos(const llama_ubatch * ubatch, uint32_t n_kv, uint32_t extent, bool causal_attn) const;
+
     // idx(i, j) = i*(extent + 1) + rel; out-of-band cells map to the zero column `extent`
     void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
@@ -330,6 +339,13 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // env: LLAMA_KV_QPOS_DISABLE=1: scan the cells of the sequence for every ubatch (get_n_kv_pos_contiguous), and give the
+    //   attention the full mask (get_cells_are_pos)
+    // env: LLAMA_KV_QPOS_CHECK=1: compare the counted cells with that scan, and the query position with the full mask and
+    //   distances (check_cells_are_pos), for every ubatch, and abort if they differ
+    bool qpos_disable = false;
+    bool qpos_check   = false;
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
@@ -436,6 +452,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_pos_contiguous() const;
+    bool     get_cells_are_pos() const; // false in the reserve context
     uint32_t get_n_kv_rows() const;
     uint32_t get_size() const;
 
@@ -478,6 +495,9 @@ public:
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
     void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
+    // see llama_kv_cache::check_cells_are_pos()
+    void check_cells_are_pos(const llama_ubatch * ubatch, uint32_t extent, bool causal_attn) const;
+
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
@@ -504,7 +524,7 @@ private:
     // the index of the cur ubatch to process
     size_t i_cur = 0;
 
-    // get_n_kv_pos_contiguous() of ubatch i_cur once applied: the check scans the cells of the sequence, and the
+    // get_n_kv_pos_contiguous() of ubatch i_cur once applied: the check may scan the cells of the sequence, and the
     // graph build or reuse check and set_input each ask for it
     mutable size_t   i_pos_contiguous = SIZE_MAX;
     mutable uint32_t n_pos_contiguous = 0;

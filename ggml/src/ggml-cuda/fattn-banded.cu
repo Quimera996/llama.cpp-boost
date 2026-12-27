@@ -24,7 +24,8 @@ static __device__ __forceinline__ float fattn_banded_load(
     }
 }
 
-// distance of query iq to cell ik: the cell distance, or q_pos - k_pos when the cells are not the positions
+// distance of query iq to cell ik: the cell distance with the queries at the last cells, or q_pos - k_pos when the cells are not
+// the positions, or q_pos - ik when they are and the queries are not at the last cells (q_pos without k_pos)
 static __device__ __forceinline__ int64_t fattn_banded_dist(
         const int32_t * __restrict__ k_pos, const int32_t * __restrict__ q_pos, const int64_t iq, const int64_t ik,
         const int64_t q_offset) {
@@ -32,7 +33,7 @@ static __device__ __forceinline__ int64_t fattn_banded_dist(
         const int32_t kp = k_pos[ik];
         return kp < 0 ? -1 : int64_t(q_pos[iq]) - kp;
     }
-    const int64_t rel_dist = iq + q_offset - ik;
+    const int64_t rel_dist = (q_pos ? int64_t(q_pos[iq]) : iq + q_offset) - ik;
     return rel_dist;
 }
 
@@ -692,9 +693,9 @@ static __global__ void flash_attn_ext_banded_vec(
     const int rt = min(t, NR - 1);
     const char * m_row = mask ? mask + uint64_t(iq_r[rt])*m_nb1 + uint64_t(ih_r[rt] % mask_ne2)*m_nb2 + uint64_t(ib % mask_ne3)*m_nb3 : nullptr;
     const char * r_row = rel + uint64_t(ih_r[rt])*r_nb1 + uint64_t(iq_r[rt])*r_nb2 + uint64_t(ib % rel_ne3)*r_nb3;
-    // the cell the row's query is aligned to, or its position when the cells are not the positions
+    // the position of the row's query (without k_pos also its cell), or else the cell it is aligned to
     const int32_t * kp = k_pos ? k_pos + ib*kpos_s1 : nullptr;
-    const int64_t q_pos = kp ? int64_t(q_pos_d[ib*qpos_s1 + iq_r[rt]]) : iq_r[rt] + (n_kv - n_q);
+    const int64_t q_pos = q_pos_d ? int64_t(q_pos_d[ib*qpos_s1 + iq_r[rt]]) : iq_r[rt] + (n_kv - n_q);
 
     if (tid < NR) {
         max_s[tid] = -INFINITY;
@@ -1516,8 +1517,8 @@ static __global__ void flash_attn_ext_banded_mma(
     const int64_t q_offset = n_kv - n_q;
 
     // causal without a mask and with cell distances: the tiles after the last cell the last query of this block sees
-    // are masked whole, skip them (with positions the cells are not in order)
-    if (causal && !k_pos) {
+    // are masked whole, skip them (with positions the cells are not in order, or the queries are not at the last cells)
+    if (causal && !q_pos) {
         const int64_t last = ((qt + 1)*BQ < n_q ? (qt + 1)*BQ : n_q) - 1 + q_offset;
         kt_end = last < 0 ? kt_begin : (last/BK + 1 < kt_end ? last/BK + 1 : kt_end);
     }
@@ -1620,7 +1621,7 @@ static __global__ void flash_attn_ext_banded_mma(
         const int64_t dist_hi = iq_w + 15 + q_offset - kv0;
         const int64_t dist_lo = iq_w + q_offset - (kv0 + BK - 1);
         // with positions the band is not a cell range: test every element
-        const bool in_band = kp || (dist_hi >= 0 && dist_lo < rel_extent);
+        const bool in_band = qp || (dist_hi >= 0 && dist_lo < rel_extent);
 
 #pragma unroll
         for (int j = 0; j < BK/8; ++j) {
@@ -1875,13 +1876,13 @@ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * d
     }
     const ggml_tensor * k_pos = dst->src[7];
     const ggml_tensor * q_pos = dst->src[8];
-    if ((k_pos == nullptr) != (q_pos == nullptr)) {
+    // q_pos without k_pos: the cells are the positions
+    if (k_pos && (!q_pos || k_pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(k_pos) || k_pos->ne[0] != k->ne[1] ||
+            (k_pos->ne[1] != 1 && k_pos->ne[1] != q->ne[3]))) {
         return false;
     }
-    if (k_pos && (k_pos->type != GGML_TYPE_I32 || q_pos->type != GGML_TYPE_I32 ||
-            !ggml_is_contiguous(k_pos) || !ggml_is_contiguous(q_pos) ||
-            k_pos->ne[0] != k->ne[1] || q_pos->ne[0] != q->ne[1] ||
-            (k_pos->ne[1] != 1 && k_pos->ne[1] != q->ne[3]) || (q_pos->ne[1] != 1 && q_pos->ne[1] != q->ne[3]))) {
+    if (q_pos && (q_pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(q_pos) || q_pos->ne[0] != q->ne[1] ||
+            (q_pos->ne[1] != 1 && q_pos->ne[1] != q->ne[3]))) {
         return false;
     }
     if (m && m->type == GGML_TYPE_F16 && m->nb[0] == sizeof(half) && !ggml_is_contiguous(m)) {

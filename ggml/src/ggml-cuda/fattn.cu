@@ -665,8 +665,8 @@ bool ggml_cuda_flash_attn_ext_banded_use_mma(const int device, const ggml_tensor
         return false;
     }
 
-    // the MMA kernel passes rel in the sinks slot, and indexes it by cell distance only
-    if (dst->src[4] || dst->src[7]) {
+    // the MMA kernel passes rel in the sinks slot, and indexes it by cell distance only, with the queries at the last cells
+    if (dst->src[4] || dst->src[7] || dst->src[8]) {
         return false;
     }
 

@@ -13338,6 +13338,50 @@ struct test_flash_attn_ext_banded_causal_pos : public test_flash_attn_ext_banded
     }
 };
 
+// the causal attention without a mask over cells that are the positions, with the queries n_pad cells before the last cell: the op
+// has the positions of the queries only. The K and V of the cells after the queries are large, so that one that is taken shows
+struct test_flash_attn_ext_banded_causal_qpos : public test_flash_attn_ext_banded_causal_pos {
+    const int64_t n_pad;
+
+    test_flash_attn_ext_banded_causal_qpos(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
+            int64_t n_pad, ggml_type kv_type)
+        : test_flash_attn_ext_banded_causal_pos(d, n_head, n_head_kv, n_q, n_kv, rel_extent, kv_type), n_pad(n_pad) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_banded_causal_pos::vars() + ",q_pos_only=1,n_pad=" + std::to_string(n_pad);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext_banded_causal_pos::build_graph(ctx);
+        ggml_flash_attn_ext_banded_set_pos(out, nullptr, out->src[8]);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_banded_causal_pos::initialize_tensors(ctx);
+        std::vector<int32_t> q_pos(n_q);
+        for (int64_t i = 0; i < n_q; ++i) {
+            q_pos[i] = int32_t(n_kv - n_pad - n_q + i);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "q_pos") == 0) {
+                ggml_backend_tensor_set(t, q_pos.data(), 0, q_pos.size()*sizeof(int32_t));
+            } else if (n_pad > 0 && (strcmp(t->name, "k") == 0 || strcmp(t->name, "v") == 0)) {
+                std::vector<float>   src(d*n_pad, 8.0f);
+                std::vector<uint8_t> dst(ggml_row_size(t->type, d)*n_pad);
+                if (t->type == GGML_TYPE_F32) {
+                    memcpy(dst.data(), src.data(), dst.size());
+                } else {
+                    ggml_quantize_chunk(t->type, src.data(), dst.data(), 0, n_pad, d, nullptr);
+                }
+                for (int64_t ih = 0; ih < t->ne[2]; ++ih) {
+                    ggml_backend_tensor_set(t, dst.data(), ih*t->nb[2] + (n_kv - n_pad)*t->nb[1], dst.size());
+                }
+            }
+        }
+    }
+};
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
@@ -16825,6 +16869,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(128, 24, 8, n_q, n_q == 512 ? 2048 : 1000, 1280, kv_type));
         }
         test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(64, 8, 2, 17, 700, 64, kv_type));
+    }
+    // causal over cells that are the positions, padded behind the queries: decode (vec) in one and more chunks, MMA and split shapes
+    for (ggml_type kv_type : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F32, GGML_TYPE_Q5_1 }) {
+        for (int64_t n_pad : { 0, 1, 77, 255 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_banded_causal_qpos(128, 24, 8,  1,  256, 1280, n_pad, kv_type));
+            test_cases.emplace_back(new test_flash_attn_ext_banded_causal_qpos(128, 24, 8,  1, 4096, 1280, n_pad, kv_type));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_banded_causal_qpos(128, 24, 8,  1, 47104, 1280, 100, kv_type));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_causal_qpos(128, 24, 8,  3,  4096, 1280,  77, kv_type));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_causal_qpos(128, 24, 8, 17,  4096, 1280, 200, kv_type));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_causal_qpos(128, 24, 8, 65,  1024,   64, 130, kv_type));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_causal_qpos( 64,  8, 2,  1,  1000,   64,  33, kv_type));
     }
     // K/V the MMA kernel does not read take the split kernel
     for (ggml_type kv_type : { GGML_TYPE_F32, GGML_TYPE_Q5_1 }) {

@@ -371,6 +371,14 @@ llama_kv_cache::llama_kv_cache(
 
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
+
+    const char * LLAMA_KV_QPOS_DISABLE = getenv("LLAMA_KV_QPOS_DISABLE");
+    const char * LLAMA_KV_QPOS_CHECK   = getenv("LLAMA_KV_QPOS_CHECK");
+    qpos_disable = LLAMA_KV_QPOS_DISABLE && atoi(LLAMA_KV_QPOS_DISABLE) != 0;
+    qpos_check   = LLAMA_KV_QPOS_CHECK   && atoi(LLAMA_KV_QPOS_CHECK)   != 0 && !qpos_disable;
+    if (qpos_check) {
+        LLAMA_LOG_WARN("%s: LLAMA_KV_QPOS_CHECK is set: the cells are checked in full for every ubatch, which is slow\n", __func__);
+    }
 }
 
 void llama_kv_cache::init_rotation(const char * name_tag) {
@@ -1348,21 +1356,56 @@ uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const 
 
     // the sequence must be one run of cells c0 + pos, pos = 0..pos_max; the cells before c0 hold other sequences
     // (several slots in a unified cache) and are masked, so the distances stay cell differences
-    uint32_t c0 = 0;
-    while (c0 < cells.size() && (cells.is_empty(c0) || !cells.seq_has(c0, seq_id))) {
-        ++c0;
-    }
-    if ((uint64_t) c0 + pos_max + 1 > cells.size()) {
-        return 0;
-    }
-    for (llama_pos pos = 0; pos <= pos_max; ++pos) {
-        const uint32_t i = c0 + pos;
-        if (cells.is_empty(i) || cells.pos_get(i) != pos || !cells.seq_has(i, seq_id)) {
+    const auto scan = [&]() -> uint32_t {
+        uint32_t c0 = 0;
+        while (c0 < cells.size() && (cells.is_empty(c0) || !cells.seq_has(c0, seq_id))) {
+            ++c0;
+        }
+        if ((uint64_t) c0 + pos_max + 1 > cells.size()) {
             return 0;
         }
+        for (llama_pos pos = 0; pos <= pos_max; ++pos) {
+            const uint32_t i = c0 + pos;
+            if (cells.is_empty(i) || cells.pos_get(i) != pos || !cells.seq_has(i, seq_id)) {
+                return 0;
+            }
+        }
+
+        return c0 + pos_max + 1;
+    };
+
+    // the sequence is in cell 0: c0 is 0, and the run is there iff pos_max + 1 of its cells are at their positions, which the
+    // cells count as they change. The scan reads every cell of the sequence, for every token
+    if (qpos_disable || cells.is_empty(0) || !cells.seq_has(0, seq_id)) {
+        return scan();
     }
 
-    return c0 + pos_max + 1;
+    const uint32_t result = cells.seq_n_cells_at_pos(seq_id) == (uint32_t) pos_max + 1 ? pos_max + 1 : 0;
+
+    if (qpos_check && result != scan()) {
+        GGML_ABORT("LLAMA_KV_QPOS_CHECK: sequence %d, last position %d: %u cells counted at their positions, the scan gives %u",
+                seq_id, pos_max, cells.seq_n_cells_at_pos(seq_id), scan());
+    }
+
+    return result;
+}
+
+bool llama_kv_cache::get_cells_are_pos(const slot_info & sinfo, const llama_ubatch & ubatch) const {
+    if (qpos_disable) {
+        return false;
+    }
+
+    // this also checks the ubatch: one sequence, at its last positions
+    const uint32_t n_used = get_n_kv_pos_contiguous(sinfo, ubatch);
+    if (n_used == 0) {
+        return false;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    // the run starts at cell 0, and no other cell repeats one of the positions
+    return n_used == (uint32_t) ubatch.pos[ubatch.n_tokens - 1] + 1 && cells.seq_n_cells(seq_id) == n_used;
 }
 
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
@@ -2235,6 +2278,52 @@ void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * 
         data[j] = cells.is_empty(j) ? -1 : cells.pos_get(j);
     }
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+}
+
+void llama_kv_cache::check_cells_are_pos(const llama_ubatch * ubatch, uint32_t n_kv, uint32_t extent, bool causal_attn) const {
+    if (!qpos_check) {
+        return;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    GGML_ASSERT(ctx);
+
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    llm_attn_mask mask;
+    mask.raw = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, n_kv, n_tokens, 1, 1);
+    ggml_tensor * rel_pos = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv, n_tokens);
+
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()) };
+    GGML_ASSERT(buf);
+
+    set_input_attn_mask(mask, ubatch, causal_attn);
+    set_input_relative_pos(rel_pos, ubatch, extent);
+
+    const float   * mask_data = (const float   *) mask.raw->data;
+    const int32_t * rel_data  = (const int32_t *) rel_pos->data;
+
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        for (int64_t j = 0; j < n_kv; ++j) {
+            // what the attention computes from the query position
+            const int64_t dist    = (int64_t) ubatch->pos[i] - j;
+            const bool    visible = dist >= 0;
+
+            const bool    visible_ref = mask_data[i*n_kv + j] == 0.0f;
+            const int64_t dist_ref    = rel_data[i*n_kv + j];
+
+            if (visible != visible_ref || (visible && std::min<int64_t>(dist, extent) != dist_ref)) {
+                GGML_ABORT("LLAMA_KV_QPOS_CHECK: query at position %d, cell %d of %u: visible %d at distance %d by the query position, "
+                        "visible %d at distance %d (at most %u) by the cells", ubatch->pos[i], (int) j, n_kv, visible, (int) dist,
+                        visible_ref, (int) dist_ref, extent);
+            }
+        }
+    }
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
@@ -3294,6 +3383,15 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
     return n_pos_contiguous;
 }
 
+bool llama_kv_cache_context::get_cells_are_pos() const {
+    if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
+        return false;
+    }
+    // the view must hold every cell of the sequence
+    const llama_ubatch & ubatch = ubatches[i_cur];
+    return kv->get_cells_are_pos(sinfos[i_cur], ubatch) && (uint32_t) ubatch.pos[ubatch.n_tokens - 1] < (uint32_t) n_kv;
+}
+
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
@@ -3381,6 +3479,10 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_cell_pos(dst, ubatch);
+}
+
+void llama_kv_cache_context::check_cells_are_pos(const llama_ubatch * ubatch, uint32_t extent, bool causal_attn) const {
+    kv->check_cells_are_pos(ubatch, n_kv, extent, causal_attn);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

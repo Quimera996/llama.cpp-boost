@@ -1,6 +1,7 @@
 // ggml_flash_attn_ext_banded_set_causal against an explicit causal mask: the same op, inputs and backend, once with an
 // F16 mask that hides the cells after each query (and the empty cells) and once with no mask and the causal flag.
-// The two must agree on every backend that runs the causal op, with cell distances and with cell positions.
+// The two must agree on every backend that runs the causal op, with cell distances, with cell positions, and with the positions of
+// the queries alone (the cells are the positions, with empty cells after the queries).
 // Also checks that a backend refuses a causal op it cannot run instead of aborting.
 
 #include "ggml.h"
@@ -26,6 +27,7 @@ struct causal_config {
     ggml_type kv_type;
     bool      sinks;
     bool      positions; // cell positions with empty cells and a gap; else the cells are the positions, queries at the tail
+    int64_t   n_pad = -1; // >= 0: the cells are the positions, the queries n_pad cells before the last: the causal op gets q_pos only
 };
 
 struct causal_data {
@@ -67,6 +69,13 @@ static causal_data make_data(const causal_config & c, uint32_t seed) {
         for (int64_t i = 0; i < c.n_q; ++i) {
             data.q_pos[i] = pos_of(q0 + i);
         }
+    } else if (c.n_pad >= 0) {
+        for (int64_t j = 0; j < c.n_kv - c.n_pad; ++j) {
+            data.k_pos[j] = int32_t(j);
+        }
+        for (int64_t i = 0; i < c.n_q; ++i) {
+            data.q_pos[i] = int32_t(c.n_kv - c.n_pad - c.n_q + i);
+        }
     } else {
         // the cells are the positions, the queries the last n_q
         for (int64_t j = 0; j < c.n_kv; ++j) {
@@ -106,14 +115,15 @@ static bool run(ggml_backend_t backend, const causal_config & c, const causal_da
     ggml_tensor * r  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, c.extent, c.n_head, c.n_q, 1);
     ggml_tensor * m  = causal ? nullptr : ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, c.n_kv, c.n_q, 1, 1);
     ggml_tensor * s  = c.sinks ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.n_head, c.n_q) : nullptr;
-    ggml_tensor * kp = c.positions ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, c.n_kv) : nullptr;
-    ggml_tensor * qp = c.positions ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, c.n_q) : nullptr;
+    const bool q_pos_only = c.n_pad >= 0 && causal; // the masked op has both
+    ggml_tensor * kp = c.positions || (c.n_pad >= 0 && !causal) ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, c.n_kv) : nullptr;
+    ggml_tensor * qp = kp || q_pos_only ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, c.n_q) : nullptr;
 
     ggml_tensor * out = ggml_flash_attn_ext_banded(ctx.get(), q, k, v, m, r, 1.0f/float(c.d), c.extent);
     if (s) {
         ggml_flash_attn_ext_add_sinks(out, s);
     }
-    if (kp) {
+    if (qp) {
         ggml_flash_attn_ext_banded_set_pos(out, kp, qp);
     }
     if (causal) {
@@ -137,6 +147,8 @@ static bool run(ggml_backend_t backend, const causal_config & c, const causal_da
     }
     if (kp) {
         ggml_backend_tensor_set(kp, data.k_pos.data(), 0, data.k_pos.size()*sizeof(int32_t));
+    }
+    if (qp) {
         ggml_backend_tensor_set(qp, data.q_pos.data(), 0, data.q_pos.size()*sizeof(int32_t));
     }
     if (m) {
@@ -209,6 +221,14 @@ int main() {
         { 128, 24, 8,  17, 1000, 1280, GGML_TYPE_Q4_0, true,  true  },
         { 128, 24, 8,  17, 1000, 1280, GGML_TYPE_F32,  true,  true  },
         {  64,  8, 2,  17,  700,   64, GGML_TYPE_F16,  false, true  },
+        { 128, 24, 8,   1,  256, 1280, GGML_TYPE_Q4_0, true,  false, 255 },
+        { 128, 24, 8,   1, 4096, 1280, GGML_TYPE_Q4_0, true,  false,   0 },
+        { 128, 24, 8,   1, 4096, 1280, GGML_TYPE_Q4_0, true,  false, 200 },
+        { 128, 24, 8,   1, 4096, 1280, GGML_TYPE_Q8_0, true,  false,  77 },
+        { 128, 24, 8,   3, 4096,   64, GGML_TYPE_F16,  true,  false,  77 },
+        { 128, 24, 8,  17, 1000, 1280, GGML_TYPE_Q4_0, true,  false, 200 },
+        { 128, 24, 8, 512, 2048, 1280, GGML_TYPE_F16,  true,  false, 130 },
+        { 128,  8, 2,  65,  333,   32, GGML_TYPE_F32,  false, false,  70 },
     };
     const double max_nmse = 1e-5;
 
@@ -228,8 +248,8 @@ int main() {
             const bool ok_m = run(backend.get(), c, data, false, masked);
             const bool ok_c = run(backend.get(), c, data, true,  causal);
             char desc[160];
-            snprintf(desc, sizeof(desc), "d %lld n_q %lld n_kv %lld %s sinks %d pos %d", (long long) c.d, (long long) c.n_q,
-                    (long long) c.n_kv, ggml_type_name(c.kv_type), c.sinks, c.positions);
+            snprintf(desc, sizeof(desc), "d %lld n_q %lld n_kv %lld %s sinks %d pos %d pad %d", (long long) c.d, (long long) c.n_q,
+                    (long long) c.n_kv, ggml_type_name(c.kv_type), c.sinks, c.positions, (int) c.n_pad);
             if (!ok_c) {
                 printf("  %-60s causal not supported, skipped\n", desc);
                 continue;

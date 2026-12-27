@@ -1530,6 +1530,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
     }
 
+    if (banded_q_pos) {
+        // the graph has the query position from the token positions (inp_pos), there is nothing to fill
+        attn_ctx->get_base()->check_cells_are_pos(ubatch, extent, cparams.causal_attn);
+    }
+
     // padded banded: query i is at cell n_kv_used - n_tokens + i, the op aligns it to n_kv - n_tokens + i,
     // so band column j holds distance j - (n_kv - n_kv_used)
     for (int i = 0; i < 2; ++i) {
@@ -1587,11 +1592,12 @@ uint32_t llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(
 }
 
 void llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(const llama_kv_cache_iswa_context * kv,
-        const llama_ubatch & ubatch, uint32_t (&n)[2], bool (&use_pos)[2]) const {
+        const llama_ubatch & ubatch, uint32_t (&n)[2], bool (&use_pos)[2], bool & q_pos) const {
     for (int i = 0; i < 2; ++i) {
         n[i]       = 0;
         use_pos[i] = false;
     }
+    q_pos = false;
     if (!banded) {
         return;
     }
@@ -1627,6 +1633,9 @@ void llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(const llama_kv_cache_i
         n[0]       = kv->get_base()->get_n_kv();
         use_pos[0] = true;
     }
+    // a decode step: the mask and the positions of the cells are as long as the chat, and most steps need neither. The reserve
+    // graph keeps the mask and the shift table, the larger graph of the two, for the steps that do
+    q_pos = banded_causal_ok && banded_pad && n_tokens == 1 && n[0] > 0 && !use_pos[0] && kv->get_base()->get_cells_are_pos();
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -1663,7 +1672,11 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     if (banded) {
         uint32_t n[2];
         bool     use_pos[2];
-        get_n_kv_banded(attn_ctx, params.ubatch, n, use_pos);
+        bool     q_pos;
+        get_n_kv_banded(attn_ctx, params.ubatch, n, use_pos, q_pos);
+        // the cells and the use of their positions below can be the same with and without the query position alone, e.g. after a
+        // rollback that removes cells which repeated earlier positions
+        res &= q_pos == banded_q_pos;
         for (int i = 0; i < 2; ++i) {
             res &= n[i] == n_kv_banded[i];
             res &= use_pos[i] == (self_k_pos[i] != nullptr);

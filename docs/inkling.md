@@ -82,3 +82,12 @@ With top-k 0 and top-p 1.0 the sampler works through the whole vocabulary for ev
 | Variable | Effect |
 |---|---|
 | `LLAMA_SAMPLER_DISABLE_VEC_DIST` | with any value, even 0: the scalar loops |
+
+## Attention from the query position alone
+
+In a chat without gaps, cell p of the cache holds position p. Then the banded decode kernel works out the mask and the distances from the position of the token, and the server uploads neither. The cells are counted as they change. After a gap, or with a second sequence, the full inputs are used again.
+
+| Variable | Effect |
+|---|---|
+| `LLAMA_KV_QPOS_DISABLE=1` | the mask and the distance table for every token |
+| `LLAMA_KV_QPOS_CHECK=1` | for tests: compares both ways for every batch and aborts on a difference, slow |

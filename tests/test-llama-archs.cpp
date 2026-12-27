@@ -1529,6 +1529,12 @@ struct env_guard {
     env_guard & operator=(const env_guard &) = delete;
 };
 
+// whether LLAMA_KV_QPOS_DISABLE is set: no decode step takes the query position alone (llama_kv_cache::get_cells_are_pos)
+static bool kv_qpos_disabled() {
+    const char * disable = getenv("LLAMA_KV_QPOS_DISABLE");
+    return disable && atoi(disable) != 0;
+}
+
 // whether the CUDA backend fuses the relative-position bias of the dense attention (ggml_cuda_try_fuse_rel_bias): not with these variables
 static bool cuda_fuses_rel_bias() {
     for (const char * name : { "GGML_CUDA_DISABLE_REL_BIAS_FUSION", "GGML_CUDA_DISABLE_FUSION" }) {
@@ -1549,6 +1555,18 @@ struct inkling2_log {
     bool rel_bias_fused  = false; // the first relative-position bias (ggml_cuda_try_fuse_rel_bias)
     bool kernel_q4       = false; // the first run of the banded decode kernel for one token over q4_0 K and V (fattn_banded_vec_launch)
 };
+
+// whether the loader stacks the Q8_0 attention projections of every layer on CUDA
+static bool stacks_attn() {
+    const char * disable = getenv("LLAMA_STACKED_ATTN_DISABLE");
+    return !disable || atoi(disable) == 0;
+}
+
+// for a check with Q8_0 attention projections (q8_attn): the stack must be there on CUDA. The CPU has none (check_stacked_attn)
+static std::string check_is_stacked(const llm_arch arch, const bool cuda, const bool q8_attn, const int n_stacked) {
+    const int n_expected = !cuda || !q8_attn || !stacks_attn() ? 0 : arch == LLM_ARCH_INKLING2_LOOP ? 4 : 3;
+    return n_stacked == n_expected ? "" : std::to_string(n_stacked) + " layers stacked, not " + std::to_string(n_expected);
+}
 
 // Inkling 2 with Q8_0 attention projections: on CUDA and Metal the loader stacks those of a layer (llama_model_inkling2::post_load_data)
 // and a single token takes one matmul for the six. n_stacked: set by the log callback at each load. Returns what is wrong, empty if nothing
@@ -1684,13 +1702,15 @@ static std::string check_stacked_attn(const llm_arch arch, const bool looped, co
 //   weight = exp(scale*Q.K + mask + bias), out = sum(weight*V)/(exp(sink) + sum(weight))
 // - FLASH_ATTN_EXT: bias = table[indices[cell, query], head, query] (ggml_flash_attn_ext_add_indexed_bias), or none: it is in the mask
 // - FLASH_ATTN_EXT_BANDED: bias = rel[distance, head, query] for 0 <= distance < extent, the distance from the positions of the
-//   cells if the op has them, else from the cell numbers; a causal op takes no cell at a negative distance (ggml.h)
+//   cells if the op has them, else from the cell numbers and the position of the query if the op has that, else from the cell
+//   numbers with the queries at the last cells; a causal op takes no cell at a negative distance (ggml.h)
 // K and V are read as the cache holds them: a quantized row has the values that every kernel reads. The sums are in double, so
 // "exact" has none of what the kernels round: the CPU kernels and the dense one-query CUDA kernel quantize Q to 8 bits for a
 // quantized K, the dense CUDA kernel for several queries reads an F16 copy of K and V and sums in half precision (fattn-vec.cuh,
 // fattn-tile.cuh)
 struct kv_q4_attn {
     bool               banded = false;
+    char               form   = '-';  // banded: see banded_form
     std::vector<float> out;   // [n_embd_head, n_head, n_tokens], what "kqv_out-<layer>" names
     std::vector<float> exact; // the same from the inputs; empty: an op that is not one of the forms above
     std::vector<float> q;     // the queries as the op got them
@@ -1698,6 +1718,20 @@ struct kv_q4_attn {
     double             rel_err = -1.0; // banded: how far its bias is from the product of the table and Rcur in double, see rel_exact_err
     bool               rel_f32 = false; // banded: whether that product is asked to be exact FP32 (GGML_PREC_F32_PEDANTIC)
     uint64_t           kv_hash = 0;    // of the bytes of K and V as the op read them (FNV-1a)
+
+    // what a FLASH_ATTN_EXT_BANDED has besides K, V, Q, the bias and the sinks:
+    // 'p': the positions of the cells and of the queries, 'q': the position of the query only, and no mask but the causal flag,
+    // 'm': a mask and cell distances, '?': anything else
+    static char banded_form(const ggml_tensor * op) {
+        const bool causal = ((const int32_t *) op->op_params)[6] != 0;
+        if (op->src[7] != nullptr && op->src[8] != nullptr) {
+            return 'p';
+        }
+        if (op->src[7] == nullptr && op->src[8] != nullptr && op->src[3] == nullptr && causal) {
+            return 'q';
+        }
+        return op->src[7] == nullptr && op->src[8] == nullptr && op->src[3] != nullptr && !causal ? 'm' : '?';
+    }
 
     static std::vector<uint8_t> bytes(const ggml_tensor * t) {
         std::vector<uint8_t> data(ggml_nbytes(t));
@@ -1776,6 +1810,7 @@ struct kv_q4_attn {
 
         kv_q4_attn res;
         res.banded = op->op == GGML_OP_FLASH_ATTN_EXT_BANDED;
+        res.form   = res.banded ? banded_form(op) : '-';
         res.out.resize(ggml_nelements(op));
         ggml_backend_tensor_get(op, res.out.data(), 0, ggml_nbytes(op));
 
@@ -1802,8 +1837,9 @@ struct kv_q4_attn {
             params[1] == 0.0f && params[2] == 0.0f &&
             (mask == nullptr || (mask->type == GGML_TYPE_F16 && mask->ne[0] == n_kv && mask->ne[1] >= n_tokens && mask->ne[3] == 1)) &&
             (sinks == nullptr || sinks->type == GGML_TYPE_F32) &&
-            (res.banded ? rel != nullptr && rel->type == GGML_TYPE_F32 && rel->ne[3] == 1 && (k_pos == nullptr) == (q_pos == nullptr) &&
-                          (k_pos == nullptr || (k_pos->type == GGML_TYPE_I32 && q_pos->type == GGML_TYPE_I32 && k_pos->ne[1] == 1 && q_pos->ne[1] == 1))
+            (res.banded ? rel != nullptr && rel->type == GGML_TYPE_F32 && rel->ne[3] == 1 && (k_pos == nullptr || q_pos != nullptr) &&
+                          (k_pos == nullptr || (k_pos->type == GGML_TYPE_I32 && k_pos->ne[1] == 1)) &&
+                          (q_pos == nullptr || (q_pos->type == GGML_TYPE_I32 && q_pos->ne[1] == 1))
                         : (table == nullptr) == (indices == nullptr) &&
                           (table == nullptr || (table->type == GGML_TYPE_F32 && indices->type == GGML_TYPE_I32)));
         if (!known) {
@@ -1844,6 +1880,8 @@ struct kv_q4_attn {
                         if (k_pos) {
                             const int32_t pos = at<int32_t>(k_pos_data, ic*k_pos->nb[0]);
                             dist = pos < 0 ? -1 : (int64_t) at<int32_t>(q_pos_data, iq*q_pos->nb[0]) - pos;
+                        } else if (q_pos) {
+                            dist = (int64_t) at<int32_t>(q_pos_data, iq*q_pos->nb[0]) - ic;
                         }
                         if (causal && dist < 0) {
                             add = -INFINITY;
@@ -2100,7 +2138,8 @@ static std::string check_kv_q4(const llm_arch arch, const bool looped, const std
     const char * env_as_cuda = "LLAMA_INKLING_AS_CUDA";
     const char * env_copy    = "LLAMA_INKLING_DENSE_COPY_MAX_MIB";
     // the user chose the paths
-    for (const char * name : { env_min_kv, env_as_cuda, env_copy, "LLAMA_INKLING_DENSE_NMAX", "LLAMA_INKLING_DENSE_KV_MAX", "LLAMA_INKLING_BANDED_POS" }) {
+    for (const char * name : { env_min_kv, env_as_cuda, env_copy, "LLAMA_INKLING_DENSE_NMAX", "LLAMA_INKLING_DENSE_KV_MAX", "LLAMA_INKLING_BANDED_POS",
+            "LLAMA_INKLING_BANDED_CAUSAL" }) {
         if (getenv(name) != nullptr) {
             LOG("\ncheck_kv_q4: skipped, %s is set and chooses the attention paths\n", name);
             return "";
@@ -2367,22 +2406,35 @@ static std::string check_kv_q4(const llm_arch arch, const bool looped, const std
         const std::string layout = n_hole ? "a hole and a shift, " : "";
 
         // one token. The cache of 256 cells is below and at the threshold; never: the reference
+        // form: what the banded attention gets, see banded_form. The mask only with LLAMA_KV_QPOS_DISABLE
+        struct one_token { const char * min_kv; char form; };
         kv_q4_run ref;
-        for (const char * min_kv : { "-1", "257", "256" }) {
-            const bool banded = atoi(min_kv) == 256;
+        for (const one_token & cfg : { one_token { "-1", '-' }, one_token { "257", '-' }, one_token { "256", 'm' }, one_token { "256", 'q' } }) {
+            const char * min_kv = cfg.min_kv;
+            const bool   banded = atoi(min_kv) == 256;
+            const bool   qpos   = cfg.form == 'q' && !kv_qpos_disabled();
+            const char   form   = !banded ? '-' : n_hole ? 'p' : qpos ? 'q' : 'm';
             kernel_q4 = false;
             kv_q4_run run;
             {
                 const env_guard guard(env_min_kv, min_kv);
+                const env_guard guard_qpos("LLAMA_KV_QPOS_DISABLE", qpos ? nullptr : "1");
                 run = run_kv_q4(model.get(), tokens, n_prompt, 1, n_hole, ref.batches.empty() ? nullptr : &ref);
             }
             if (ref.batches.empty()) {
                 ref = run;
             }
-            const std::string name = layout + "one token, banded from " + min_kv + " cells";
+            const std::string name = layout + "one token, banded from " + min_kv + " cells" + (banded && !qpos ? ", LLAMA_KV_QPOS_DISABLE" : "");
             const std::string err  = compare(name, ref, run, banded ? n_full : 0);
             if (!err.empty()) {
                 return err;
+            }
+            for (const kv_q4_run::batch_t & b : run.batches) {
+                for (const auto & [layer, attn] : b.attn) {
+                    if (attn.banded && attn.form != form) {
+                        return name + ": the banded attention of layer " + layer + " has the form '" + attn.form + "', not '" + form + "'";
+                    }
+                }
             }
             // the kernel must run when the graph is banded, and only then
             if (cuda && kernel_q4 != banded && !no_vec) {
@@ -2406,6 +2458,242 @@ static std::string check_kv_q4(const llm_arch arch, const bool looped, const std
                 return err;
             }
         }
+    }
+    return "";
+}
+
+// The decode steps of Inkling 2 with q4_0 K and V whose banded attention gets the position of the query and nothing else that
+// depends on the cells (llama_kv_cache::get_cells_are_pos), through what a server does with a chat: a checkpoint and a rollback,
+// batches between the steps, a hole, a context shift, a saved and restored state, a cleared memory, a cache that grows past 256
+// cells. The same steps run with LLAMA_KV_QPOS_DISABLE=1, which gives the attention the full mask, and with
+// LLAMA_KV_QPOS_CHECK=1, which compares the query position with that mask in every step and aborts if they differ
+struct kv_qpos_run {
+    std::vector<std::vector<float>> logits; // of each decode step
+    std::string                     forms;  // and the form of its banded attentions (kv_q4_attn::banded_form), '-' without one, 'x' if they differ
+    char                            form     = '-';
+    int                             n_reused = 0; // the batches that took the graph of the batch before
+};
+
+static kv_qpos_run run_kv_qpos(llama_model * model, const std::vector<llama_token> & tokens) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    kv_qpos_run run;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx             = 512;
+    ctx_params.n_batch           = 512;
+    ctx_params.n_ubatch          = 64;
+    ctx_params.n_threads         = 4;
+    ctx_params.n_threads_batch   = 4;
+    ctx_params.type_k            = GGML_TYPE_Q4_0;
+    ctx_params.type_v            = GGML_TYPE_Q4_0;
+    ctx_params.cb_eval_user_data = &run;
+    ctx_params.cb_eval           = [](ggml_tensor * t, bool ask, void * user_data) {
+        kv_qpos_run & run = *(kv_qpos_run *) user_data;
+        if (ask && t->op == GGML_OP_FLASH_ATTN_EXT_BANDED) {
+            const char form = kv_q4_attn::banded_form(t);
+            run.form = run.form == '-' || run.form == form ? form : 'x';
+        }
+        return !ask;
+    };
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    llama_memory_t mem = llama_get_memory(lctx.get());
+
+    common_batch batch(lctx.get());
+    llama_pos pos    = 0;
+    size_t    i_next = 0; // the tokens do not repeat with the positions, so that a stale cell shows
+    auto decode = [&](const uint32_t n) {
+        batch.clear();
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[i_next++ % tokens.size()], pos++, 0, i + 1 == n);
+        }
+        run.form = '-';
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+    };
+    auto steps = [&](const int n) {
+        for (int i = 0; i < n; i++) {
+            decode(1);
+            const float * logits = llama_get_logits_ith(lctx.get(), 0);
+            run.logits.emplace_back(logits, logits + n_vocab);
+            run.forms += run.form;
+        }
+        run.forms += ' ';
+    };
+    auto save = [&](const llama_state_seq_flags flags) {
+        std::vector<uint8_t> data(llama_state_seq_get_size_ext(lctx.get(), 0, flags));
+        if (llama_state_seq_get_data_ext(lctx.get(), data.data(), data.size(), 0, flags) != data.size()) {
+            throw std::runtime_error("failed to save the state");
+        }
+        return data;
+    };
+    auto restore = [&](const std::vector<uint8_t> & data, const llama_state_seq_flags flags) {
+        if (llama_state_seq_set_data_ext(lctx.get(), data.data(), data.size(), 0, flags) != data.size()) {
+            throw std::runtime_error("failed to restore the state");
+        }
+    };
+    auto remove = [&](const llama_pos p0, const llama_pos p1) {
+        if (!llama_memory_seq_rm(mem, 0, p0, p1)) {
+            throw std::runtime_error("failed to remove tokens");
+        }
+    };
+
+    decode(40);
+    steps(4);
+
+    // a context checkpoint of the server: the state of the window and the convolutions, the rest is rolled back
+    const llama_pos            pos_ckpt = pos;
+    const std::vector<uint8_t> ckpt     = save(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    steps(3);
+    restore(ckpt, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    remove(pos_ckpt, -1);
+    pos = pos_ckpt;
+    steps(3);
+
+    // prompt tails between the steps
+    decode(4);
+    steps(2);
+    decode(33);
+    steps(2);
+
+    const llama_pos            pos_full = pos;
+    const std::vector<uint8_t> full     = save(LLAMA_STATE_SEQ_FLAGS_NONE);
+
+    // a hole, which the next tokens fill: cells that are not the positions
+    remove(10, 14);
+    steps(6);
+
+    // back to the saved chat
+    restore(full, LLAMA_STATE_SEQ_FLAGS_NONE);
+    pos = pos_full;
+    steps(2);
+
+    // a hole of one cell: 2, 3 and 4 cells fewer at their positions than a chat without a hole has
+    remove(10, 11);
+    steps(3);
+
+    // one position moved to the next: every cell is in use and the new tokens are at their positions, one cell is not
+    restore(full, LLAMA_STATE_SEQ_FLAGS_NONE);
+    pos = pos_full;
+    llama_memory_seq_add(mem, 0, 10, 11, 1);
+    steps(3);
+
+    // a context shift
+    restore(full, LLAMA_STATE_SEQ_FLAGS_NONE);
+    pos = pos_full;
+    remove(10, 14);
+    llama_memory_seq_add(mem, 0, 14, -1, -4);
+    pos -= 4;
+    steps(6);
+
+    // cells behind the free ones that repeat earlier positions: the sequence is in cells [0, pos] in order, but the mask also shows
+    // the others, so it stays
+    restore(full, LLAMA_STATE_SEQ_FLAGS_NONE);
+    pos = pos_full;
+    steps(2);
+    remove(pos - 18, pos - 10);
+    llama_memory_seq_add(mem, 0, pos - 10, -1, -18);
+    pos -= 18;
+    steps(3);
+
+    // a rollback to the checkpoint removes them. Nothing else changes for the graph, so only the query position tells the graph of
+    // the step before from the one that this step must have (can_reuse)
+    restore(ckpt, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    remove(pos_ckpt, -1);
+    pos = pos_ckpt;
+    steps(3);
+
+    // another chat
+    llama_memory_clear(mem, true);
+    pos = 0;
+    decode(20);
+    steps(2);
+
+    // the saved chat in an empty memory, as a server restores a slot after it loaded the model
+    llama_memory_clear(mem, true);
+    restore(full, LLAMA_STATE_SEQ_FLAGS_NONE);
+    pos = pos_full;
+    steps(2);
+
+    // over a boundary of the padded n_kv: another graph
+    decode(252 - pos);
+    steps(8);
+
+    run.n_reused = llama_perf_context(lctx.get()).n_reused;
+
+    return run;
+}
+
+// returns what is wrong, empty if nothing
+// q8_attn: with Q8_0 attention projections, which are stacked on CUDA. n_stacked: set by the log callback at each load
+static std::string check_kv_qpos(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool q8_attn, int & n_stacked, const bool verbose) {
+    for (const char * name : { "LLAMA_INKLING_BANDED_Q4_MIN_KV", "LLAMA_INKLING_AS_CUDA", "LLAMA_INKLING_BANDED_POS", "LLAMA_INKLING_BANDED_CAUSAL" }) {
+        if (getenv(name) != nullptr) {
+            LOG("\ncheck_kv_qpos: skipped, %s is set and chooses the attention paths\n", name);
+            return "";
+        }
+    }
+    n_stacked = -1;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, q8_attn, true);
+    llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 400.0f, 16.0f);
+    const std::string err_stack = check_is_stacked(arch, cuda, q8_attn, n_stacked);
+    if (!err_stack.empty()) {
+        return err_stack;
+    }
+
+    const env_guard as_cuda("LLAMA_INKLING_AS_CUDA", cuda ? nullptr : "1");
+    const env_guard min_kv ("LLAMA_INKLING_BANDED_Q4_MIN_KV", "0");
+
+    kv_qpos_run ref;
+    kv_qpos_run run;
+    {
+        const env_guard disable("LLAMA_KV_QPOS_DISABLE", "1");
+        ref = run_kv_qpos(model.get(), tokens);
+    }
+    {
+        const env_guard check("LLAMA_KV_QPOS_CHECK", "1");
+        run = run_kv_qpos(model.get(), tokens);
+    }
+
+    std::string       forms_run = "qqqq qqq qqq qq qq pppppp qq ppp ppp pppppp qq mmm qqq qq qq qqqqqqqq ";
+    std::string       forms_ref = forms_run;
+    std::replace(forms_ref.begin(), forms_ref.end(), 'q', 'm');
+    if (kv_qpos_disabled()) {
+        forms_run = forms_ref; // the user turned it off: both runs are without it
+    }
+    if (ref.forms != forms_ref || run.forms != forms_run) {
+        return "the banded attentions of the steps have the forms '" + run.forms + "', not '" + forms_run + "', and with LLAMA_KV_QPOS_DISABLE '" +
+            ref.forms + "', not '" + forms_ref + "'";
+    }
+
+    // one graph for consecutive steps, or the test does not show a stale one. After the rollback that follows the repeated positions
+    // the run with the mask keeps its graph, and the other one must build another
+    const int n_rebuilt = kv_qpos_disabled() ? 0 : 1;
+    if (run.n_reused < 20 || run.n_reused + n_rebuilt != ref.n_reused) {
+        return std::to_string(run.n_reused) + " graphs reused, and " + std::to_string(ref.n_reused) + " with LLAMA_KV_QPOS_DISABLE, not " +
+            std::to_string(n_rebuilt) + " more";
+    }
+
+    // The bias table of the two graphs has another number of rows, so on CUDA (cuBLAS) its last bits may differ, and a q4_0 store may
+    // turn that into a quantization step: the limits of check_kv_q4 for that case (nmse_logits_cuda, nmse_logits_q). An Apple M5
+    // gives the same bits in both runs. A bias at the next distance moves the logits by 5e-3 or more
+    const double nmse_max = cuda ? 3e-2 : 1e-3;
+    double       nmse_run = 0.0;
+    for (size_t i = 0; i < run.logits.size(); i++) {
+        const double e = nmse(ref.logits[i], run.logits[i]);
+        nmse_run = std::max(nmse_run, e);
+        if (!(e <= nmse_max)) {
+            return "step " + std::to_string(i) + ": the logits differ from those with LLAMA_KV_QPOS_DISABLE by NMSE " + std::to_string(e);
+        }
+    }
+    if (verbose) {
+        LOG("check_kv_qpos: %s, %zu steps, forms %s: logits NMSE at most %.2e, %d graphs reused\n", q8_attn ? "Q8_0 projections" : "F32 projections",
+                run.logits.size(), run.forms.c_str(), nmse_run, run.n_reused);
     }
     return "";
 }
@@ -2976,6 +3264,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             };
                             if (cuda || reg == "CPU") {
                                 add_err("check_kv_q4", check_kv_q4(arch, looped, dc.devs, cuda, tokens, seed, stdev, ud.kernel_q4, info));
+                                for (const bool q8_attn : { false, true }) {
+                                    const std::string proj = q8_attn ? ", Q8_0 projections" : ", F32 projections";
+                                    add_err("check_kv_qpos"   + proj, check_kv_qpos  (arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud.n_stacked_attn, info));
+                                }
                             }
 
                             // the relative-position bias of a dense attention on CUDA: one chain per visit, for one token and for two.
