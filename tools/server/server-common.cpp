@@ -1750,6 +1750,8 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
             llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
+            // a model that opens a block although thinking is off can close it at once
+            llama_params["reasoning_min_tokens"] = inputs.enable_thinking ? json_value(body, "reasoning_min_tokens", opt.reasoning_min) : 0;
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
         }
     }

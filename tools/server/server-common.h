@@ -393,6 +393,7 @@ struct server_chat_params {
     bool enable_thinking = true;
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
+    int  reasoning_min = 0;
     std::string media_path;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;

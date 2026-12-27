@@ -10143,6 +10143,39 @@ static void test_reasoning_budget_tokens_per_request() {
     }
 }
 
+static void test_reasoning_min_tokens_per_request() {
+    LOG_DBG("%s\n", __func__);
+
+    server_chat_params opt;
+    opt.tmpls            = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+    opt.use_jinja        = true;
+    opt.enable_thinking  = true;
+    opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    opt.reasoning_min    = 5;
+
+    auto get = [&](const json & extra) {
+        json body = {
+            {"messages", json::array({json{{"role", "user"}, {"content", "hello"}}})},
+        };
+        for (const auto & item : extra.items()) {
+            body[item.key()] = item.value();
+        }
+        std::vector<raw_buffer> out_files;
+        common_chat_session     out_session;
+        return oaicompat_chat_params_parse(nullptr, body, opt, out_files, out_session).at("reasoning_min_tokens").get<int>();
+    };
+
+    assert_equals(5, get(json::object()));
+    assert_equals(8, get({{"reasoning_min_tokens", 8}}));
+    assert_equals(0, get({{"reasoning_min_tokens", 0}}));
+
+    // thinking is off
+    assert_equals(0, get({{"reasoning_min_tokens", 8}, {"reasoning_effort", "off"}}));
+    assert_equals(0, get({{"reasoning_min_tokens", 8}, {"chat_template_kwargs", {{"enable_thinking", false}}}}));
+    opt.enable_thinking = false;
+    assert_equals(0, get(json::object()));
+}
+
 static void test_reasoning_budget_message_per_request() {
     LOG_DBG("%s\n", __func__);
     // Same code path as test_reasoning_budget_tokens_per_request: the Qwen3 template's
@@ -10409,6 +10442,7 @@ int main(int argc, char ** argv) {
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
+        test_reasoning_min_tokens_per_request();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

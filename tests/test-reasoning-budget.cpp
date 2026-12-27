@@ -8,6 +8,8 @@
 #undef NDEBUG
 #endif
 
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -350,6 +352,120 @@ static void test_reasoning_budget_end_match() {
     fprintf(stderr, "  Test 'matched end sequence' passed\n");
 }
 
+static void test_reasoning_min_tokens() {
+    const std::vector<llama_tokens> start  = {{100}};
+    const std::vector<llama_tokens> end    = {{101}, {103, 104}};
+    const llama_tokens              forced = {102, 101};
+    const llama_tokens              eog    = {106};
+
+    // the tokens that apply() does not allow, only_end: a grammar allows nothing but the end
+    auto held = [](llama_sampler * sampler, bool only_end = false, bool shuffled = false) {
+        std::vector<llama_token_data> cur;
+        for (llama_token i = 0; i < 110; i++) {
+            const llama_token id = shuffled ? 109 - i : i;
+            cur.push_back({ id, only_end && id != 101 ? -INFINITY : 1.0f, 0.0f });
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+
+        llama_tokens res;
+        for (const auto & c : cur) {
+            if (c.logit == -INFINITY) {
+                res.push_back(c.id);
+            }
+        }
+        std::sort(res.begin(), res.end());
+        GGML_ASSERT(only_end || common_reasoning_budget_is_applied(sampler) == !res.empty());
+        return res;
+    };
+    auto accept = [](llama_sampler * sampler, const llama_tokens & tokens) {
+        for (const llama_token token : tokens) {
+            llama_sampler_accept(sampler, token);
+        }
+    };
+
+    // the end token, the first token of a longer end sequence and the end of the output
+    const llama_tokens all = {101, 103, 106};
+
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, INT_MAX, REASONING_BUDGET_IDLE, 2, eog);
+
+        GGML_ASSERT(held(sampler).empty());
+        for (int block = 0; block < 2; block++) {
+            accept(sampler, {100});
+            GGML_ASSERT(held(sampler) == all);
+            GGML_ASSERT(held(sampler, false, true) == all);
+            GGML_ASSERT(held(sampler, true).size() == 109); // the only allowed token stays
+            accept(sampler, {50});
+
+            auto * clone = llama_sampler_clone(sampler);
+            GGML_ASSERT(held(clone) == all);
+            accept(clone, {51});
+            GGML_ASSERT(held(clone).empty());
+            llama_sampler_free(clone);
+
+            GGML_ASSERT(held(sampler) == all);
+            accept(sampler, {51});
+            GGML_ASSERT(held(sampler).empty());
+            accept(sampler, {103, 104});
+            GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+            GGML_ASSERT(held(sampler).empty());
+        }
+
+        // a forced end is not held back
+        accept(sampler, {100});
+        GGML_ASSERT(common_reasoning_budget_force(sampler));
+        GGML_ASSERT(held(sampler).size() == 109);
+        accept(sampler, forced);
+        GGML_ASSERT(held(sampler).empty());
+
+        llama_sampler_reset(sampler);
+        GGML_ASSERT(held(sampler).empty());
+        llama_sampler_free(sampler);
+    }
+
+    // a smaller budget wins, a budget of 0 is as before
+    for (const int32_t budget : { 0, 1 }) {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, budget, REASONING_BUDGET_IDLE, 5, eog);
+        accept(sampler, {100});
+        if (budget == 1) {
+            GGML_ASSERT(held(sampler) == all);
+            accept(sampler, {50});
+        }
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+        GGML_ASSERT(held(sampler).size() == 109);
+        llama_sampler_free(sampler);
+    }
+
+    // a grammar allows the end and a token that the logit bias bans after this sampler: without the end no token would be left
+    for (const bool banned : { false, true }) {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, INT_MAX, REASONING_BUDGET_IDLE, 2, eog,
+            banned ? llama_tokens{50} : llama_tokens{});
+        accept(sampler, {100});
+        GGML_ASSERT(held(sampler) == all);
+
+        std::vector<llama_token_data> cur;
+        for (llama_token i = 0; i < 110; i++) {
+            cur.push_back({ i, i == 50 || i == 101 ? 1.0f : -INFINITY, 0.0f });
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+        GGML_ASSERT(cur[50].logit == 1.0f);
+        GGML_ASSERT((cur[101].logit == 1.0f) == banned);
+        llama_sampler_free(sampler);
+    }
+
+    // off
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, INT_MAX, REASONING_BUDGET_IDLE);
+        accept(sampler, {100});
+        GGML_ASSERT(held(sampler).empty());
+        llama_sampler_free(sampler);
+    }
+
+    fprintf(stderr, "  Test 'minimum length' passed\n");
+}
+
 // UTF-8 boundary detection unit test
 // Tests common_utf8_is_complete() from reasoning-budget.h
 static void test_utf8_boundary_detection() {
@@ -511,8 +627,9 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_min_tokens();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();

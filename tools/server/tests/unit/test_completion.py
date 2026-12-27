@@ -944,3 +944,88 @@ def test_prompt_cache_used_when_slot_holds_a_shorter_prefix():
     n_reuse, n_cached = completion_cached(PROMPT_LONG, id_slot=1)
     assert n_cached == n_cold - n_reuse
     assert n_reuse < n_cold - n_short
+
+
+@pytest.mark.parametrize("flag,field,n_min", [
+    (None, None, 0),
+    (3,    None, 3),
+    (None, 3,    3),
+    (3,    0,    0),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_reasoning_min(flag, field, n_min, stream):
+    global server
+    server.reasoning_min = flag
+    server.start()
+
+    # tags of one token each
+    tags = []
+    for text in "abcdefghijklmnopqrstuvwxyz":
+        res = server.make_request("POST", "/tokenize", data={"content": text})
+        assert res.status_code == 200
+        if len(res.body["tokens"]) == 1:
+            tags.append((text, res.body["tokens"][0]))
+    (start, id_start), (end, id_end) = tags[:2]
+
+    # the grammar opens a block, then the model always wants to end it. The vocabulary has a space in front of each word
+    data = {
+        "prompt": "hello",
+        "n_predict": 8,
+        "temperature": 0.0,
+        "return_tokens": True,
+        "grammar": f'root ::= " {start}" (" {start}" | " {end}")*',
+        "reasoning_budget_start_tag": start,
+        "reasoning_budget_end_tags": [end],
+        "logit_bias": [[id_end, 1000], [id_start, 500]],
+    }
+    if field is not None:
+        data["reasoning_min_tokens"] = field
+
+    if stream:
+        tokens = []
+        for chunk in server.make_stream_request("POST", "/completion", data={**data, "stream": True}):
+            tokens += chunk["tokens"]
+    else:
+        res = server.make_request("POST", "/completion", data=data)
+        assert res.status_code == 200
+        tokens = res.body["tokens"]
+
+    assert tokens == [id_start] * (1 + n_min) + [id_end] * (7 - n_min)
+
+
+def test_reasoning_min_blank_and_grammar():
+    global server
+    server.reasoning_min = 3
+    server.start()
+
+    def token(text):
+        res = server.make_request("POST", "/tokenize", data={"content": text})
+        assert res.status_code == 200
+        return res.body["tokens"][-1]
+
+    data = {
+        "prompt": "hello",
+        "n_predict": 36,
+        "temperature": 0.0,
+        "return_tokens": True,
+        "reasoning_budget_start_tag": "a",
+        "reasoning_budget_end_tags": ["b"],
+        "logit_bias": [[token("b"), 1000], [token("\n"), 700], [token("a"), 500]],
+    }
+
+    # line breaks do not count, but the model cannot write them forever
+    res = server.make_request("POST", "/completion", data={**data, "grammar": r'root ::= " a" (" a" | " b" | "\n")*'})
+    assert res.status_code == 200
+    assert res.body["tokens"] == [token("a")] + [token("\n")] * 32 + [token("b")] * 3
+
+    # the grammar allows only the end of the reply
+    res = server.make_request("POST", "/completion", data={**data, "grammar": 'root ::= " a"'})
+    assert res.status_code == 200
+    assert res.body["content"] == " a"
+    assert res.body["stop_type"] == "eos"
+
+    # the grammar allows only the end of the block, and tokens that the logit bias bans: another word and the two tokens for a space
+    data["logit_bias"] = [[token("b"), 1000], [token("c"), False], [token("  "), False], [35, False]]
+    res = server.make_request("POST", "/completion", data={**data, "grammar": 'root ::= " a" (" b" | " c")'})
+    assert res.status_code == 200
+    assert res.body["content"] == " a b"

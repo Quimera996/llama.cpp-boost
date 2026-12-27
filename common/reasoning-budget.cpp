@@ -53,6 +53,10 @@ struct token_matcher {
     void reset() { state = 0; }
 };
 
+static bool has_text(const llama_vocab * vocab, llama_token token, bool special) {
+    return vocab == nullptr || common_token_to_piece(vocab, token, special).find_first_not_of(" \t\r\n") != std::string::npos;
+}
+
 struct common_reasoning_budget_ctx {
     const llama_vocab * vocab;
 
@@ -69,6 +73,17 @@ struct common_reasoning_budget_ctx {
     size_t force_pos;         // next position in forced_tokens to force
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
+
+    // for the minimum length
+    int32_t min_tokens;       // tokens with text before the reasoning block can end
+    int32_t n_text;           // tokens with text in the reasoning block
+    int32_t n_blank;          // tokens without text since the last one with text
+    llama_tokens hold_tokens; // tokens that are not allowed before that
+    llama_tokens banned_tokens; // tokens that a sampler after this one never allows
+
+    bool is_holding() const {
+        return state == REASONING_BUDGET_COUNTING && n_text < min_tokens && n_blank < COMMON_REASONING_MIN_MAX_BLANK;
+    }
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
@@ -84,6 +99,8 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
+                ctx->n_text = 0;
+                ctx->n_blank = 0;
                 COM_TRC("activated, budget=%d tokens\n", ctx->budget);
 
                 if (ctx->remaining <= 0) {
@@ -103,6 +120,15 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 ctx->end_match = match;
                 COM_TRC("%s", "deactivated (natural end)\n");
                 break;
+            }
+
+            if (ctx->is_holding()) {
+                if (has_text(ctx->vocab, token, false)) {
+                    ctx->n_text++;
+                    ctx->n_blank = 0;
+                } else {
+                    ctx->n_blank++;
+                }
             }
 
             bool utf8_complete = true;
@@ -154,6 +180,8 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
+                ctx->n_text = 0;
+                ctx->n_blank = 0;
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
@@ -168,8 +196,50 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
     }
 }
 
+static void common_reasoning_budget_hold_end(const common_reasoning_budget_ctx * ctx, llama_token_data_array * cur_p) {
+    const auto & hold = ctx->hold_tokens;
+
+    llama_token_data best_end = { LLAMA_TOKEN_NULL, -INFINITY, 0.0f };
+    float            best     = -INFINITY; // of the other tokens
+    for (size_t i = 0; i < cur_p->size; i++) {
+        const auto & cur = cur_p->data[i];
+        if (!(cur.logit > best) || std::find(ctx->banned_tokens.begin(), ctx->banned_tokens.end(), cur.id) != ctx->banned_tokens.end()) {
+            continue;
+        }
+        if (std::find(hold.begin(), hold.end(), cur.id) == hold.end()) {
+            best = cur.logit;
+        } else if (cur.logit > best_end.logit) {
+            best_end = cur;
+        }
+    }
+
+    if (best == -INFINITY) {
+        // a grammar allows nothing else, or only banned tokens
+        return;
+    }
+
+    for (const llama_token token : hold) {
+        // the candidates are usually in token order
+        auto * end = cur_p->data + cur_p->size;
+        auto * it  = (size_t) token < cur_p->size && cur_p->data[token].id == token ? cur_p->data + token :
+            std::find_if(cur_p->data, end, [&](const llama_token_data & cur) { return cur.id == token; });
+        if (it != end) {
+            it->logit = -INFINITY;
+        }
+    }
+
+    if (best_end.logit > best) {
+        COM_DBG("held back the end of reasoning: token %d was the most likely one after %d of %d tokens\n", best_end.id, ctx->n_text, ctx->min_tokens);
+    }
+}
+
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    if (ctx->is_holding()) {
+        common_reasoning_budget_hold_end(ctx, cur_p);
+        return;
+    }
 
     if (ctx->state != REASONING_BUDGET_FORCING) {
         // passthrough — don't modify logits
@@ -194,6 +264,8 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
     ctx->state = REASONING_BUDGET_IDLE;
     ctx->remaining = ctx->budget;
+    ctx->n_text = 0;
+    ctx->n_blank = 0;
     ctx->start_matcher.reset();
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
@@ -203,7 +275,8 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
 static struct llama_sampler * common_reasoning_budget_init_state(
         const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
         const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
-        int32_t budget, common_reasoning_budget_state initial_state);
+        int32_t budget, common_reasoning_budget_state initial_state, int32_t min_tokens, const llama_tokens & eog_tokens,
+        const llama_tokens & banned_tokens);
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
 
@@ -241,10 +314,22 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
+        common_reasoning_budget_state     initial_state,
+        int32_t                           min_tokens,
+        const llama_tokens              & eog_tokens,
+        const llama_tokens              & banned_tokens) {
     // promote COUNTING with budget <= 0 to FORCING
     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
         initial_state = REASONING_BUDGET_FORCING;
+    }
+
+    // of an end sequence, hold back the first token with text: a line break in front of the tag stays allowed
+    llama_tokens hold_tokens = eog_tokens;
+    for (const auto & seq : end_seqs) {
+        const auto it = std::find_if(seq.begin(), seq.end(), [&](llama_token token) { return has_text(vocab, token, true); });
+        if (it != seq.end()) {
+            hold_tokens.push_back(*it);
+        }
     }
 
     return llama_sampler_init(
@@ -259,6 +344,11 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .state         = */ initial_state,
             /* .force_pos     = */ 0,
             /* .end_match     = */ -1,
+            /* .min_tokens    = */ min_tokens,
+            /* .n_text        = */ 0,
+            /* .n_blank       = */ 0,
+            /* .hold_tokens   = */ std::move(hold_tokens),
+            /* .banned_tokens = */ banned_tokens,
         }
     );
 }
@@ -269,8 +359,11 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
-    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
+        common_reasoning_budget_state     initial_state,
+        int32_t                           min_tokens,
+        const llama_tokens              & eog_tokens,
+        const llama_tokens              & banned_tokens) {
+    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state, min_tokens, eog_tokens, banned_tokens);
 }
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {
@@ -278,6 +371,16 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
         return REASONING_BUDGET_IDLE;
     }
     return ((const common_reasoning_budget_ctx *)smpl->ctx)->state;
+}
+
+bool common_reasoning_budget_is_applied(const struct llama_sampler * smpl) {
+    if (!smpl) {
+        return false;
+    }
+
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+
+    return ctx->state == REASONING_BUDGET_FORCING || ctx->is_holding();
 }
 
 const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sampler * smpl) {

@@ -413,13 +413,32 @@ struct common_sampler * common_sampler_init(
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_min_tokens > 0 || params.reasoning_control)) {
+        llama_tokens eog_tokens;
+        for (const auto & b : params.logit_bias_eog) {
+            eog_tokens.push_back(b.token);
+        }
+
+        llama_tokens banned_tokens;
+        for (const auto & b : params.logit_bias) {
+            if (b.bias == -INFINITY) {
+                banned_tokens.push_back(b.token);
+            }
+        }
+        int32_t n_suppress = 0;
+        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        banned_tokens.insert(banned_tokens.end(), suppress, suppress + n_suppress);
+
         rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},
             params.reasoning_budget_end,
             params.reasoning_budget_forced,
-            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
+            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens,
+            REASONING_BUDGET_IDLE,
+            params.reasoning_min_tokens,
+            eog_tokens,
+            banned_tokens);
 
         for (const auto & token : prefill_tokens) {
             llama_sampler_accept(rbudget, token);
@@ -720,9 +739,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    // the reasoning budget (while it forces its end) and the grammar need all the candidates
+    // the reasoning budget (while it forces its end or holds it back) and the grammar need all the candidates
     const bool preselect = gsmpl->top_k_first > 0 && !(grammar_first && grammar_should_apply(gsmpl)) &&
-        common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING;
+        !common_reasoning_budget_is_applied(rbudget);
 
     gsmpl->set_logits(ctx, idx, preselect);
 
@@ -748,12 +767,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
-    // apply reasoning budget first
-    llama_sampler_apply(rbudget, &cur_p);
-
     if (grammar_first && grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr, &cur_p);
     }
+
+    // after the grammar, see min_tokens in common_reasoning_budget_init()
+    llama_sampler_apply(rbudget, &cur_p);
 
     llama_sampler_apply(chain, &cur_p);
 
@@ -780,11 +799,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
     gsmpl->set_logits(ctx, idx);
 
-    llama_sampler_apply(rbudget,  &cur_p);
-
     if (grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr,  &cur_p);
     }
+
+    llama_sampler_apply(rbudget,  &cur_p);
 
     llama_sampler_apply(chain, &cur_p);
 

@@ -254,6 +254,32 @@ int main(int argc, char ** argv) {
         assert(tm.words != words);
     }
 
+    // minimum length of a thinking block: until it has 30 words with text, the full list is needed and the end is held back
+    {
+        auto p = base;
+        p.reasoning_min_tokens   = 30;
+        p.reasoning_budget_start = { 10 };
+        p.reasoning_budget_end   = { { 11 } };
+        p.logit_bias_eog         = { { 12, -INFINITY } };
+        const int64_t n_pre = tm.run("thinking minimum", p, n, false, false, [&](common_sampler * smpl, int i) {
+            if (i == 0) {
+                common_sampler_accept(smpl, 10, true);
+            }
+            llama_get_logits_ith(tm.ctx, -1)[11] = 100.0f;
+            llama_get_logits_ith(tm.ctx, -1)[12] =  90.0f;
+        });
+
+        const auto end = std::find(tm.words.begin(), tm.words.end(), 11);
+        const int  n_held = end - tm.words.begin();
+        assert(n_held >= 30 && n_held < n);
+        assert(std::find(tm.words.begin(), end, 12) == end);
+        assert(30 == std::count_if(tm.words.begin(), end, [&](llama_token word) {
+            return common_token_to_piece(tm.ctx, word, false).find_first_not_of(" \t\r\n") != std::string::npos;
+        }));
+        // the clone test samples some words twice, see above
+        assert(n_pre == n_all - n_held - (n_held + 24)/50);
+    }
+
     llama_init.reset();
     llama_backend_free();
     printf("OK\n");

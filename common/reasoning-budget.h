@@ -15,6 +15,9 @@ enum common_reasoning_budget_state {
     REASONING_BUDGET_DONE,         // passthrough forever
 };
 
+// tokens without text in a row that end the wait for min_tokens
+#define COMMON_REASONING_MIN_MAX_BLANK 32
+
 // Creates a reasoning budget sampler that limits token generation inside a
 // reasoning block (e.g. between <think> and </think>).
 //
@@ -32,6 +35,13 @@ enum common_reasoning_budget_state {
 //   forced_tokens  - token sequence forced when budget expires
 //   budget         - max tokens allowed in the reasoning block
 //   initial_state  - initial state
+//   min_tokens     - tokens with text that each reasoning block must have before it can end (0 = off). Spaces and line breaks do
+//                    not count, but after COMMON_REASONING_MIN_MAX_BLANK of them in a row the end is allowed, so a model that has
+//                    nothing to say does not write them forever. The budget wins if it is smaller.
+//                    Apply it after a grammar: the end stays allowed if nothing else is
+//   eog_tokens     - tokens that end the whole output, held back like the end sequences while min_tokens is not reached
+//   banned_tokens  - tokens with a logit bias of -inf, which is applied after this sampler: the end also stays allowed if
+//                    the grammar allows nothing but these
 //
 struct llama_sampler * common_reasoning_budget_init(
         const struct llama_vocab        * vocab,
@@ -39,9 +49,15 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
+        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE,
+        int32_t                           min_tokens    = 0,
+        const llama_tokens              & eog_tokens    = {},
+        const llama_tokens              & banned_tokens = {});
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
+
+// true if the next apply changes the candidates: the end is forced, or held back until min_tokens is reached
+bool common_reasoning_budget_is_applied(const struct llama_sampler * smpl);
 
 // The end sequence that transitioned the sampler to DONE, or nullptr if none
 // was recorded. Cleared when a new start sequence re-arms the sampler.
