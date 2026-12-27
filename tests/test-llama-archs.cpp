@@ -1291,6 +1291,7 @@ struct decode_trace {
     std::vector<std::string> weights; // what the matmuls read as src0
     std::vector<std::string> merged;  // the merged weights among them, see post_load_data of llama_model_inkling2 and llama_model_inkling2_loop
     int                      n_rel_exact = 0; // the products with Rcur that are asked to be exact FP32 (GGML_PREC_F32_PEDANTIC)
+    int                      n_q_pos     = 0; // the banded attentions that get the position of the query and not those of the cells
 
     // the values that show the six attention projections of each layer visit of the Inkling 2 graph: Qcur, Kcur, Vcur and Rcur, which
     // the graph names, the gate after its sigmoid ("gate-<n>") and the bias table, which holds the sinks ("bias-<n>", a dense attention)
@@ -1393,6 +1394,7 @@ static decode_trace trace_decode(llama_model * model, const std::vector<llama_to
         if (ask) {
             trace.nodes.push_back(t->op);
             trace.n_rel_exact += t->op == GGML_OP_MUL_MAT && strncmp(t->src[1]->name, "Rcur-", 5) == 0 && t->op_params[0] == GGML_PREC_F32_PEDANTIC;
+            trace.n_q_pos     += t->op == GGML_OP_FLASH_ATTN_EXT_BANDED && t->src[7] == nullptr && t->src[8] != nullptr;
         }
         if (ask && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
             std::string op = ggml_op_desc(t);
@@ -1554,7 +1556,19 @@ struct inkling2_log {
     int  loop_ctrl_fused = 0;     // see loop_ctrl_fused_form
     bool rel_bias_fused  = false; // the first relative-position bias (ggml_cuda_try_fuse_rel_bias)
     bool kernel_q4       = false; // the first run of the banded decode kernel for one token over q4_0 K and V (fattn_banded_vec_launch)
+    int  kv_store_fused  = 0;     // see kv_store_fused_form
 };
+
+// the compute capability of a CUDA device, 890 for 8.9, 0 for other devices: the launch counter of a kernel returns it too
+static int cuda_compute_capability(ggml_backend_dev_t dev) {
+    typedef uint64_t (*launches_t)(ggml_backend_dev_t dev, int * cc);
+    launches_t launches_fn = (launches_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_moe_vec_small_k_launches");
+    int cc = 0;
+    if (launches_fn) {
+        launches_fn(dev, &cc);
+    }
+    return cc;
+}
 
 // whether the loader stacks the Q8_0 attention projections of every layer on CUDA
 static bool stacks_attn() {
@@ -2919,6 +2933,229 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+// the K/V store of one token that the CUDA backend fused, from its log (ggml_cuda_try_fuse_kv_store), which has one line for each form
+// in every backend context
+enum kv_store_fused_form {
+    KV_STORE_FUSED        = 1, // the layers with a sliding window
+    KV_STORE_FUSED_FACTOR = 2, // with a factor of Q: the full-attention layers
+    KV_STORE_NOT_FUSED    = 4, // found, but not fused
+};
+
+static int parse_kv_store_fused(const char * text) {
+    if (strstr(text, "K/V store NOT fused") != nullptr) {
+        return KV_STORE_NOT_FUSED;
+    }
+    if (strstr(text, "K/V store fused") == nullptr) {
+        return 0;
+    }
+    return strstr(text, "with a factor of Q") != nullptr ? KV_STORE_FUSED_FACTOR : KV_STORE_FUSED;
+}
+
+// Inkling 2 with rotated q4_0 K and V: the CUDA backend clips, normalizes, rotates and stores the Q, K and V of one token in one kernel
+// (ggml_cuda_match_kv_store), which must leave the bytes of the separate kernels in the cache.
+// - the graph with the choices of CUDA must have the ops of that chain one after the other, once per visit
+// - on CUDA: the same tokens with and without the fusion must give the same bytes in the whole memory after each token. The graph is
+//   reused, so a cache row that a captured kernel keeps from an earlier token shows too
+// - and the same logits to nmse_logits. Not the same bits: the fusion keeps the inputs of Q allocated for longer, which can move other
+//   tensors in the compute buffer, and other fusions (L2 clip, short convolution, loop control) run or not by what overlaps. Such a
+//   change can also reach the memory, first the F32 state of the convolutions (cache_r): the message names every tensor that differs
+// The same bytes are asked on compute capability 8.9 only, where they were measured. On another card the compiler may round in another way
+// (kv-store.cu), so there an eighth of the bytes stored so far may differ, as in check_kv_q4, and the logits by its nmse_logits_q
+//
+// q8_attn: with Q8_0 attention projections, the combination that the released model runs with: on CUDA a decode step then has the stack of
+// the projections, the K/V store, the dense and the banded attention, the latter with the position of the query, and the
+// loop controllers in one graph, and the log of the run with the K/V store must show all of them. Every batch has one token, so that no
+// form comes from a larger one
+// log: filled by the log callback. Returns what is wrong, empty if nothing
+static std::string check_kv_store(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool q8_attn, inkling2_log & log, const bool verbose) {
+    const char * env_min_kv  = "LLAMA_INKLING_BANDED_Q4_MIN_KV";
+    const char * env_as_cuda = "LLAMA_INKLING_AS_CUDA";
+    const char * env_disable = "GGML_CUDA_DISABLE_KV_STORE_FUSION";
+    for (const char * name : { env_min_kv, env_as_cuda, env_disable, "GGML_CUDA_DISABLE_FUSION", "LLAMA_ATTN_ROT_DISABLE" }) {
+        if (getenv(name) != nullptr) {
+            LOG("\ncheck_kv_store: skipped, %s is set\n", name);
+            return "";
+        }
+    }
+    // the other parts of the combination, unless the user turned one off
+    bool combined = q8_attn;
+    for (const char * name : { "LLAMA_STACKED_ATTN_DISABLE", "LLAMA_MERGED_CTRL_DISABLE", "LLAMA_KV_QPOS_DISABLE",
+            "LLAMA_INKLING_BANDED_POS", "LLAMA_INKLING_BANDED_CAUSAL", "GGML_CUDA_BANDED_NO_VEC", "GGML_CUDA_DISABLE_LOOP_CTRL_FUSION",
+            "GGML_CUDA_DISABLE_REL_BIAS_FUSION" }) {
+        if (combined && getenv(name) != nullptr) {
+            LOG("\ncheck_kv_store: the parts of the graph besides the K/V store are not checked, %s is set\n", name);
+            combined = false;
+        }
+    }
+    const env_guard as_cuda(env_as_cuda, cuda ? nullptr : "1");
+
+    log.n_stacked_attn = -1;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, q8_attn, true);
+    llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER);
+    const std::string err_stack = check_is_stacked(arch, cuda, q8_attn, log.n_stacked_attn);
+    if (!err_stack.empty()) {
+        return err_stack;
+    }
+    // the visits of the full-attention layers and of all layers, see get_gguf_ctx
+    const int n_full  = arch == LLM_ARCH_INKLING2_LOOP ? 3 : looped ? 2 : 1;
+    const int n_visit = arch == LLM_ARCH_INKLING2_LOOP ? 6 : looped ? 4 : 3;
+
+    // the limit of check_kv_q4 for the logits of two runs that stored the same K and V, which differ by rounding only (6e-12 or less on
+    // the CPU). A bias at the next distance moves them by 5e-3 or more
+    const bool   same_bytes  = cuda && cuda_compute_capability(devs[0]) == 890;
+    // with Q8_0 projections a rounding difference can also move an 8-bit activation by a step
+    const double nmse_logits = !same_bytes ? 1e-3 : q8_attn ? 1e-6 : 1e-8;
+    const char * layout_note = ". If only this fails and KV_STORE of test-backend-ops passes: the fusion changes the layout of the compute "
+        "buffer, and other fusions (L2 clip, short convolution, loop control) choose their kernels by overlap, which changes the rounding";
+
+    // the dense and the banded attention in the full-attention layers
+    for (const char * min_kv : { "-1", "0" }) {
+        const env_guard   guard(env_min_kv, min_kv);
+        const std::string name = std::string("banded from ") + min_kv + " cells";
+        const bool        banded = atoi(min_kv) == 0;
+
+        const decode_trace               trace = trace_decode(model.get(), { tokens[0] }, GGML_TYPE_Q4_0);
+        const std::vector<std::string> & ops   = trace.ops;
+        if (combined) {
+            const int n_stack = std::count_if(trace.merged.begin(), trace.merged.end(), [](const std::string & weight) {
+                return weight.find(".attn_proj.merged") != std::string::npos; });
+            if (n_stack != (cuda ? n_visit : 0) || trace.n_q_pos != (banded ? n_full : 0)) {
+                return name + ": " + std::to_string(n_stack) + " stacked matmuls and " + std::to_string(trace.n_q_pos) +
+                    " banded attentions with the position of the query only, not " + std::to_string(cuda ? n_visit : 0) + " and " +
+                    std::to_string(banded ? n_full : 0);
+            }
+        }
+        for (const bool factor : { false, true }) {
+            std::vector<std::string> chain = { "MUL", "L2_NORM", "SCALE", "MUL_MAT", "L2_NORM", "SCALE", "MUL_MAT", "RMS_NORM", "MUL_MAT", "SET_ROWS", "SET_ROWS" };
+            if (factor) {
+                chain.insert(chain.begin() + 3, "MUL");
+            }
+            int n_chains = 0;
+            for (auto it = ops.begin(); (it = std::search(it, ops.end(), chain.begin(), chain.end())) != ops.end(); it += chain.size()) {
+                n_chains++;
+            }
+            const int n_expected = factor ? n_full : n_visit - n_full;
+            if (n_chains != n_expected) {
+                return name + ": " + std::to_string(n_chains) + " K/V store chains " + (factor ? "with" : "without") + " a factor of Q, not " +
+                    std::to_string(n_expected);
+            }
+        }
+        if (!cuda) {
+            continue;
+        }
+
+        struct step_t {
+            std::vector<float>                          logits;
+            std::map<std::string, std::vector<uint8_t>> memory;
+        };
+        std::vector<step_t> runs[2]; // without the fusion, with it
+        for (const bool fuse : { false, true }) {
+            const env_guard disable(env_disable, fuse ? nullptr : "1");
+            log.kv_store_fused  = 0;
+            log.loop_ctrl_fused = 0;
+            log.rel_bias_fused  = false;
+            log.kernel_q4       = false;
+
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = 0;
+            ctx_params.n_ubatch        = 64;
+            ctx_params.n_threads       = 4;
+            ctx_params.n_threads_batch = 4;
+            ctx_params.type_k          = GGML_TYPE_Q4_0;
+            ctx_params.type_v          = GGML_TYPE_Q4_0;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const size_t   n_prompt = q8_attn ? 1 : tokens.size()/2;
+            const size_t   n_end    = q8_attn ? tokens.size()/2 : tokens.size();
+
+            common_batch batch(lctx.get());
+            for (size_t pos = 0; pos < n_prompt; pos++) {
+                batch.add(tokens[pos], pos, 0, q8_attn);
+            }
+            for (size_t pos = n_prompt; ; pos++) {
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode batch");
+                }
+                if (pos > n_prompt) {
+                    step_t & step = runs[fuse].emplace_back();
+                    const float * logits = llama_get_logits_ith(lctx.get(), 0);
+                    step.logits.assign(logits, logits + n_vocab);
+                    for (ggml_tensor * t : llama_memory_get_tensors(llama_get_memory(lctx.get()))) {
+                        std::vector<uint8_t> & data = step.memory[ggml_get_name(t)];
+                        data.resize(ggml_nbytes(t));
+                        ggml_backend_tensor_get(t, data.data(), 0, data.size());
+                    }
+                }
+                if (pos == n_end) {
+                    break;
+                }
+                batch.clear();
+                batch.add(tokens[pos], pos, 0, true);
+            }
+
+            const int fused_expected = fuse ? KV_STORE_FUSED | KV_STORE_FUSED_FACTOR : 0;
+            if (log.kv_store_fused != fused_expected) {
+                return name + (fuse ? ", fused" : ", not fused") + ": the log shows the forms " + std::to_string(log.kv_store_fused) +
+                    " of the K/V store, not " + std::to_string(fused_expected);
+            }
+            if (combined && fuse) {
+                const bool has_loop  = arch == LLM_ARCH_INKLING2_LOOP || looped;
+                const int  loop_ctrl = has_loop ? LOOP_CTRL_FUSED_QKV | LOOP_CTRL_FUSED_FFN : 0;
+                // the sliding-window layers are dense in both graphs
+                if (log.loop_ctrl_fused != loop_ctrl || !log.rel_bias_fused || log.kernel_q4 != banded) {
+                    return name + ": with the K/V store the log shows the forms " + std::to_string(log.loop_ctrl_fused) + " of the loop controller, not " +
+                        std::to_string(loop_ctrl) + ", the relative-position bias " + (log.rel_bias_fused ? "fused" : "NOT fused") + ", and the banded decode kernel " +
+                        (log.kernel_q4 ? "ran" : "did not run") + (log.kernel_q4 != banded ? ", which is wrong" : "");
+                }
+            }
+        }
+
+        double nmse_max = 0.0;
+        for (size_t i = 0; i < runs[0].size(); i++) {
+            std::string diff; // the tensors that differ after this token
+            size_t n_diff_kv = 0; // the bytes of the quantized ones
+            size_t n_row     = 0; // the bytes of a token in them
+            for (const auto & [tensor, ref] : runs[0][i].memory) {
+                const auto it = runs[1][i].memory.find(tensor);
+                if (it == runs[1][i].memory.end() || it->second.size() != ref.size()) {
+                    return name + ": the runs do not have the same memory tensors";
+                }
+                size_t n_diff = 0;
+                for (size_t j = 0; j < ref.size(); j++) {
+                    n_diff += ref[j] != it->second[j];
+                }
+                if (n_diff != 0) {
+                    diff += (diff.empty() ? "" : ", ") + tensor + " (" + std::to_string(n_diff) + " bytes)";
+                }
+                // not the state of the convolutions
+                if (tensor.rfind("cache_r", 0) != 0) {
+                    n_diff_kv += n_diff;
+                    n_row     += ref.size()/256; // the cells of the test model, see get_gguf_ctx
+                }
+            }
+            if (same_bytes ? !diff.empty() : n_diff_kv > (i + 1)*n_row/8) {
+                return name + ", token " + std::to_string(i) + ": the memory is not that of the separate kernels: " + diff + layout_note;
+            }
+            const double nmse_val = nmse(runs[0][i].logits, runs[1][i].logits);
+            nmse_max = std::max(nmse_max, nmse_val);
+            if (!(nmse_val <= nmse_logits)) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), ", token %zu: the logits differ from those of the separate kernels by NMSE %.2e", i, nmse_val);
+                return name + buf + layout_note;
+            }
+        }
+        if (verbose) {
+            LOG("check_kv_store: %s, %s: %zu tokens, %s memory with and without the fusion, logits NMSE at most %.2e\n",
+                    q8_attn ? "Q8_0 projections" : "F32 projections", name.c_str(), runs[1].size(), same_bytes ? "the same" : "nearly the same", nmse_max);
+        }
+    }
+    return "";
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t : inkling2_log {
         struct {
@@ -2941,6 +3178,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         ud->loop_ctrl_fused |= parse_loop_ctrl_fused(text);
         ud->rel_bias_fused  |= strstr(text, "relative-position bias fused") != nullptr;
         ud->kernel_q4       |= strstr(text, "banded decode kernel, K q4_0, V q4_0, 1 queries") != nullptr;
+        ud->kv_store_fused  |= parse_kv_store_fused(text);
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -3267,6 +3505,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 for (const bool q8_attn : { false, true }) {
                                     const std::string proj = q8_attn ? ", Q8_0 projections" : ", F32 projections";
                                     add_err("check_kv_qpos"   + proj, check_kv_qpos  (arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud.n_stacked_attn, info));
+                                    add_err("check_kv_store"  + proj, check_kv_store (arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud, info));
                                 }
                             }
 

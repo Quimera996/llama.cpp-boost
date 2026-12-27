@@ -1362,6 +1362,11 @@ struct test_case {
         return t1_data == t2_data;
     }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+    // a further check of the graph gf on the tested backend, after the comparison with the other one. Prints what is wrong
+    virtual bool check_backend(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return true;
+    }
     virtual bool use_weight_context() { return false; }
 
     ggml_cgraph * gf = nullptr;
@@ -1652,6 +1657,10 @@ struct test_case {
             for (int i = 0; i < 4 && ud.ok; i++) {
                 ggml_backend_compare_graph_backend(backend1, backend1, gf, callback_same, &ud, &out, 1);
             }
+        }
+
+        if (ud.ok && cmp_ok) {
+            ud.ok = check_backend(backend1);
         }
 
         // Create test result
@@ -5167,6 +5176,287 @@ struct test_l2_clip : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, -4.0f, 4.0f);
         }
+    }
+};
+
+// the Q, K and V of Inkling 2 from the projections to the rows in a rotated K/V cache: Q is clipped and rotated, K is clipped, rotated
+// and stored, V is normalized, rotated and stored. The CUDA backend does this in one kernel for one token and a q4_0 cache
+// (ggml_cuda_match_kv_store). The graph has the chain twice, with the same inputs and a cache each. In the second one an intermediate
+// result is an output of the graph, so it runs in separate kernels: both must leave the same bytes in the cache, and the same Q.
+// That is asked on compute capability 8.9, where it was measured. The compiler may round in another way for another card
+// (kv-store.cu), so there 1% of the bytes in the caches may differ, a row by nmse_row at most, and Q may be off by nmse_q
+struct test_kv_store : public test_case {
+    const int64_t   n_embd_head;
+    const int64_t   n_head;
+    const int64_t   n_head_kv;
+    const bool      q_factor;
+    const int64_t   n_tokens;
+    const ggml_type type;
+    const bool      q_in_place; // the rotated Q of the first chain is written over its input
+
+    static constexpr int64_t n_cells = 5;
+    static constexpr float   thr     = 22.6f;
+
+    // a last bit that differs moves a quant by one step now and then. One such step gives a row up to 4.3e-3 (3 heads of 64 values) or
+    // 1.1e-3 (8 heads of 128)
+    static constexpr double nmse_row = 1e-2;
+    static constexpr double nmse_q   = 1e-10;
+
+    struct chain {
+        ggml_tensor * q_in  = nullptr; // one each, with the same values: the first chain may overwrite its own
+        ggml_tensor * q_out = nullptr;
+        ggml_tensor * k_mid = nullptr; // an intermediate result: a fused kernel does not write it
+        ggml_tensor * v_mid = nullptr;
+        ggml_tensor * k_set = nullptr;
+        ggml_tensor * v_set = nullptr;
+    };
+    chain                      chains[2];
+    std::vector<ggml_tensor *> inputs;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KV_STORE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { chains[0].q_out, chains[0].k_set, chains[0].v_set, chains[1].q_out, chains[1].k_set, chains[1].v_set };
+    }
+
+    // against the CPU, whose kernels round in another way: one quant of a row can be off by a step
+    double max_nmse_err() override { return 1e-3; }
+
+    std::string vars() override {
+        return VARS_TO_STR7(n_embd_head, n_head, n_head_kv, q_factor, n_tokens, type, q_in_place);
+    }
+
+    test_kv_store(int64_t n_embd_head = 128, int64_t n_head = 24, int64_t n_head_kv = 8, bool q_factor = false, int64_t n_tokens = 1,
+            ggml_type type = GGML_TYPE_Q4_0, bool q_in_place = false)
+        : n_embd_head(n_embd_head), n_head(n_head), n_head_kv(n_head_kv), q_factor(q_factor), n_tokens(n_tokens), type(type),
+          q_in_place(q_in_place) {}
+
+    bool fusable() const {
+        return n_tokens == 1 && type == GGML_TYPE_Q4_0 && (n_embd_head == 64 || n_embd_head == 128);
+    }
+
+    ggml_tensor * input(ggml_context * ctx, const char * name, ggml_type t, int64_t ne0, int64_t ne1 = 1) {
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, t, ne0, ne1);
+        ggml_set_name(res, name);
+        inputs.push_back(res);
+        return res;
+    }
+
+    static ggml_tensor * rotate(ggml_context * ctx, ggml_tensor * x, ggml_tensor * rot) {
+        ggml_tensor * res = ggml_mul_mat(ctx, rot, ggml_reshape_2d(ctx, x, rot->ne[0], ggml_nelements(x)/rot->ne[0]));
+        ggml_mul_mat_set_hint(res, GGML_HINT_SRC0_IS_HADAMARD);
+        return res;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        inputs.clear();
+        const int64_t n_embd_kv = n_embd_head*n_head_kv;
+
+        ggml_tensor * q_w   = input(ctx, "q_w",   GGML_TYPE_F32, n_embd_head, n_head);
+        ggml_tensor * q_f   = input(ctx, "q_f",   GGML_TYPE_F32, 1);
+        ggml_tensor * k_in  = input(ctx, "k",     GGML_TYPE_F32, n_embd_kv, n_tokens);
+        ggml_tensor * v_in  = input(ctx, "v",     GGML_TYPE_F32, n_embd_kv, n_tokens);
+        ggml_tensor * k_idx = input(ctx, "k_idx", GGML_TYPE_I64, n_tokens);
+        ggml_tensor * v_idx = input(ctx, "v_idx", GGML_TYPE_I64, n_tokens);
+        ggml_tensor * k_rot = input(ctx, "k_rot", GGML_TYPE_F32, n_embd_head, n_embd_head);
+        ggml_tensor * v_rot = input(ctx, "v_rot", GGML_TYPE_F32, 64, 64);
+
+        for (int i = 0; i < 2; ++i) {
+            chain & c = chains[i];
+            ggml_tensor * k_cache = input(ctx, "k_cache", type, n_embd_kv, n_cells);
+            ggml_tensor * v_cache = input(ctx, "v_cache", type, n_embd_kv, n_cells);
+
+            c.q_in = input(ctx, "q", GGML_TYPE_F32, n_embd_head*n_head, n_tokens);
+            ggml_tensor * cur = ggml_mul(ctx, ggml_reshape_3d(ctx, c.q_in, n_embd_head, n_head, n_tokens), q_w);
+            cur = ggml_scale(ctx, ggml_l2_norm(ctx, cur, thr), thr);
+            if (q_factor) {
+                cur = ggml_mul(ctx, cur, q_f);
+            }
+            c.q_out = rotate(ctx, cur, k_rot);
+
+            ggml_tensor * k = ggml_scale(ctx, ggml_l2_norm(ctx, ggml_reshape_3d(ctx, k_in, n_embd_head, n_head_kv, n_tokens), thr), thr);
+            c.k_mid = k;
+            if (i == 1) {
+                k->flags |= GGML_TENSOR_FLAG_OUTPUT;
+            }
+            k = rotate(ctx, k, k_rot);
+            ggml_tensor * v = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, v_in, n_embd_head, n_head_kv, n_tokens), 1e-5f);
+            c.v_mid = v;
+            v = rotate(ctx, v, v_rot);
+
+            c.k_set = ggml_set_rows(ctx, k_cache, ggml_view_2d(ctx, k, n_embd_kv, n_tokens, n_embd_kv*sizeof(float), 0), k_idx);
+            c.v_set = ggml_set_rows(ctx, v_cache, ggml_view_2d(ctx, v, n_embd_kv, n_tokens, n_embd_kv*sizeof(float), 0), v_idx);
+
+            // the order of the model graph
+            if (gf) {
+                for (ggml_tensor * t : { c.q_out, k, v, c.k_set, c.v_set }) {
+                    ggml_build_forward_expand(gf, t);
+                }
+            }
+        }
+        return chains[1].v_set;
+    }
+
+    static constexpr float untouched = 12345.0f;
+
+    // round: other rows of the cache, and values that are special for the norms and for the search of the largest magnitude
+    void set_inputs(int round) {
+        std::default_random_engine gen(std::random_device{}());
+        std::vector<uint8_t> cache[2];
+        std::vector<float>   q_data;
+        for (ggml_tensor * t : inputs) {
+            const std::string name = t->name;
+            if (name == "k_idx" || name == "v_idx") {
+                std::vector<int64_t> idx(n_tokens);
+                for (int64_t i = 0; i < n_tokens; ++i) {
+                    idx[i] = (round + i + (name == "v_idx" ? 2 : 0)) % n_cells;
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
+            } else if (name == "k_rot" || name == "v_rot") {
+                const int64_t n = t->ne[0];
+                std::vector<float> data(n*n);
+                for (int64_t i = 0; i < n*n; ++i) {
+                    int sign = 0;
+                    for (int64_t bits = (i/n) & (i%n); bits; bits >>= 1) {
+                        sign ^= bits & 1;
+                    }
+                    data[i] = (sign ? -1.0f : 1.0f)/sqrtf((float) n);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (name == "k_cache" || name == "v_cache") {
+                // the same bytes for both chains
+                std::vector<uint8_t> & data = cache[name == "v_cache"];
+                if (data.empty()) {
+                    init_tensor_uniform(t);
+                    data.resize(ggml_nbytes(t));
+                    ggml_backend_tensor_get(t, data.data(), 0, data.size());
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else {
+                // norms below and above the threshold of the clip
+                const float mag = round % 3 == 0 ? 0.5f : round % 3 == 1 ? 4.0f : 40.0f;
+                std::uniform_real_distribution<float> dist(-mag, mag);
+                std::vector<float> data(ggml_nelements(t));
+                for (float & x : data) {
+                    x = dist(gen);
+                }
+                if (round % 4 == 3 && (name == "k" || name == "v")) {
+                    // heads of zeros, of one magnitude with both signs, and with a single value (after the rotation: one magnitude)
+                    for (int64_t i = 0; i < n_embd_head; ++i) {
+                        data[i]                 = i % 2 ? 0.0f : -0.0f;
+                        data[n_embd_head   + i] = i % 3 ? mag : -mag;
+                        data[2*n_embd_head + i] = i == round % n_embd_head ? mag : 0.0f;
+                    }
+                }
+                if (name == "q") {
+                    if (q_data.empty()) {
+                        q_data = data;
+                    }
+                    data = q_data;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            }
+        }
+        for (const chain & c : chains) {
+            for (ggml_tensor * t : { c.k_mid, c.v_mid }) {
+                const std::vector<float> data(ggml_nelements(t), untouched);
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        if (q_in_place) {
+            // after the allocation, which gives every tensor its own memory
+            chains[0].q_out->data = chains[0].q_in->data;
+        }
+        set_inputs(0);
+    }
+
+    static std::vector<uint8_t> bytes(const ggml_tensor * t) {
+        std::vector<uint8_t> res(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, res.data(), 0, res.size());
+        return res;
+    }
+
+    static bool is_untouched(const ggml_tensor * t) {
+        std::vector<float> data(ggml_nelements(t));
+        ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+        return std::all_of(data.begin(), data.end(), [](float x) { return x == untouched; });
+    }
+
+    // the largest NMSE of a row
+    static double max_nmse_row(const ggml_tensor * a, const ggml_tensor * b) {
+        const std::vector<float> fa = tensor_to_float(a);
+        const std::vector<float> fb = tensor_to_float(b);
+        const size_t n = a->ne[0];
+        double res = 0.0;
+        for (size_t i = 0; i < fa.size(); i += n) {
+            const double e = memcmp(&fa[i], &fb[i], n*sizeof(float)) == 0 ? 0.0 : nmse(&fa[i], &fb[i], n);
+            res = std::isnan(e) ? INFINITY : std::max(res, e);
+        }
+        return res;
+    }
+
+    bool check_backend(ggml_backend_t backend) override {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        const std::string  reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        if (reg != "CUDA") {
+            return true;
+        }
+        // this launch counter also gives the compute capability
+        typedef uint64_t (*launches_t)(ggml_backend_dev_t dev, int * cc);
+        launches_t launches_fn = (launches_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_moe_vec_small_k_launches");
+        int cc = 0;
+        if (launches_fn) {
+            launches_fn(dev, &cc);
+        }
+        const bool same_bytes = cc == 890;
+
+        bool enabled = true;
+        for (const char * name : { "GGML_CUDA_DISABLE_KV_STORE_FUSION", "GGML_CUDA_DISABLE_FUSION" }) {
+            const char * env = getenv(name);
+            enabled = enabled && (env == nullptr || atoi(env) == 0);
+        }
+
+        // one graph for all rounds, as in a chat: only the values in the inputs change, the cache row among them
+        size_t n_diff[3] = { 0, 0, 0 };
+        double e_max [3] = { 0.0, 0.0, 0.0 };
+        for (int round = 0; round < 48; ++round) {
+            set_inputs(round);
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                printf("[KV_STORE] round %d failed ", round);
+                return false;
+            }
+            const bool fused[2] = { is_untouched(chains[0].k_mid) && is_untouched(chains[0].v_mid), is_untouched(chains[1].k_mid) };
+            if (fused[0] != (enabled && fusable()) || fused[1]) {
+                printf("[KV_STORE] round %d: the chain is %sfused, the reference is %sfused ", round, fused[0] ? "" : "not ", fused[1] ? "" : "not ");
+                return false;
+            }
+            const std::pair<ggml_tensor *, ggml_tensor *> pairs[] = {
+                { chains[0].k_set, chains[1].k_set }, { chains[0].v_set, chains[1].v_set }, { chains[0].q_out, chains[1].q_out } };
+            for (int i = 0; i < 3; ++i) {
+                const std::vector<uint8_t> a = bytes(pairs[i].first);
+                const std::vector<uint8_t> b = bytes(pairs[i].second);
+                for (size_t j = 0; j < a.size(); ++j) {
+                    n_diff[i] += a[j] != b[j];
+                }
+                e_max[i] = std::max(e_max[i], max_nmse_row(pairs[i].second, pairs[i].first));
+            }
+        }
+        if (n_diff[0] + n_diff[1] + n_diff[2] != 0) {
+            printf("[KV_STORE] compute capability %d.%d, bytes that differ from the separate kernels in 48 rounds: K %zu, V %zu, Q %zu, "
+                    "NMSE of a row at most: K %.2e, V %.2e, Q %.2e ", cc/100, cc/10%10, n_diff[0], n_diff[1], n_diff[2], e_max[0], e_max[1], e_max[2]);
+            const size_t n_diff_max = 48*ggml_nbytes(chains[0].k_set)/100; // K and V have the same size
+            return !same_bytes && n_diff[0] <= n_diff_max && n_diff[1] <= n_diff_max && e_max[0] <= nmse_row && e_max[1] <= nmse_row && e_max[2] <= nmse_q;
+        }
+        return true;
     }
 };
 
@@ -13779,6 +14069,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_loop_ctrl(LOOP_CTRL_FORM_QKV, 2304, 130, 1, false));
+    for (bool q_factor : { false, true }) {
+        for (int64_t n_embd_head : { 64, 128 }) {
+            test_cases.emplace_back(new test_kv_store(n_embd_head, 24, 8, q_factor));
+            test_cases.emplace_back(new test_kv_store(n_embd_head, 6, 3, q_factor));
+            test_cases.emplace_back(new test_kv_store(n_embd_head, 24, 8, q_factor, 1, GGML_TYPE_Q4_0, true));
+        }
+        // these take the separate kernels: a wider head, two tokens, another cache type
+        test_cases.emplace_back(new test_kv_store(256, 6, 3, q_factor));
+        test_cases.emplace_back(new test_kv_store(128, 24, 8, q_factor, 2));
+        test_cases.emplace_back(new test_kv_store(128, 24, 8, q_factor, 1, GGML_TYPE_Q8_0));
+    }
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));

@@ -5034,7 +5034,8 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-// For tests: the launches of the calling thread and the compute capability of the device, which decides on the layout.
+// For tests: the launches of the calling thread and the compute capability of the device, which decides on the layout. The tests of the
+// K/V store take only the latter.
 static uint64_t ggml_backend_cuda_moe_vec_small_k_launches(ggml_backend_dev_t dev, int * cc) {
     *cc = ggml_cuda_info().devices[((ggml_backend_cuda_device_context *) dev->context)->device].cc;
     return ggml_cuda_moe_vec_small_k_launches();

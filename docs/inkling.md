@@ -101,3 +101,11 @@ The layout covers IQ2_XXS and Q2_0 with rows of up to 3,072 values and a multipl
 | Variable | Effect |
 |---|---|
 | `GGML_CUDA_DISABLE_MOE_VEC_SMALL_K` | with any value, even 0: the general kernel. The sign decode stays |
+
+## Q, K and V of a token in one kernel
+
+With a q4_0 cache the CUDA backend normalizes, clips and rotates Q, K and V of one token and stores K and V in one kernel. The cache gets the same bytes on compute capability 8.9.
+
+| Variable | Effect |
+|---|---|
+| `GGML_CUDA_DISABLE_KV_STORE_FUSION=1` | separate kernels |
