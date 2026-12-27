@@ -343,6 +343,7 @@ These switches are read once, when the first matching kernel is launched.
 | Variable | Effect | Same bits as without it |
 |---|---|---|
 | `GGML_CUDA_DISABLE_PTQ1_PT_96T=1` | PTQ1_0 products without a gate always run with 128 threads per block. Without it, cards with compute capability 8.9 use 96 threads where 128 would leave warps without work: row length 6144 at 2-4 columns and 17408 at 2-3 columns. One column takes another kernel, except with `GGML_CUDA_BATCH_INVARIANT`: then both row lengths use 96 threads there too. | yes |
+| `GGML_CUDA_FA_NARROW_VERIFY=0` | Flash attention for 3-4 queries on a q4_0 K/V cache takes a tile of 64 columns. Without it, cards with compute capability 8.9 take the smallest tile that holds the queries, 32 columns, for head size 256 with 5-8 query heads per K/V head. `1` does the same on all cards, for all head sizes and also for q8_0; this is not measured. | no, other summation order |
 
 ### Unified Memory
 

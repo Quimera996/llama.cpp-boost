@@ -157,9 +157,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * V = dst->src[2];
 
+    // 3-4 queries on a quantized K/V cache that is read in place: the smallest tile that holds them, like any other batch size,
+    // e.g. 32 instead of 64 columns at ncols2 = 8. Not the same bits: other summation order.
+    // On by default where it was measured: Ada, q4_0, head size 256, more than 4 query heads per K/V head.
+    // GGML_CUDA_FA_NARROW_VERIFY=0: never, 1: on all cards for all of these kernels.
+    static const int narrow_verify_env = ggml_cuda_env_tristate("GGML_CUDA_FA_NARROW_VERIFY");
+    const bool narrow_verify = type_KV != GGML_TYPE_F16 && (narrow_verify_env >= 0 ? narrow_verify_env == 1 :
+        cc == GGML_CUDA_CC_ADA_LOVELACE && type_KV == GGML_TYPE_Q4_0 && DKQ == 256 && ncols2 == 8);
+
     // keep type_KV: the F16 instantiation converts K/V to f16 into scratch that
     // ggml_cuda_flash_attn_ext_get_alloc_size does not reserve for the in-place quantized path
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) > GGML_CUDA_CC_TURING && ggml_is_quantized(V->type) && Q->ne[1] > 2 && Q->ne[1] <= 4) {
+    if (!narrow_verify && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) > GGML_CUDA_CC_TURING && ggml_is_quantized(V->type) && Q->ne[1] > 2 && Q->ne[1] <= 4) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_KV>(ctx, dst);
         return;
     }
