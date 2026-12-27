@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-cparams.h"
 
+#include <algorithm>
 #include <bitset>
 #include <cassert>
 #include <cstring>
@@ -261,6 +262,29 @@ public:
         }
 
         return false;
+    }
+
+    // remove seq_id from its cells with a position in [p0, p1), without visiting any other cell
+    // return the lowest index of the cells that became empty, size() if there are none
+    uint32_t seq_rm_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        uint32_t res = size();
+
+        const auto & sp = seq_pos[seq_id];
+
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ) {
+            const uint32_t i = it->second;
+
+            ++it; // seq_rm() erases the element of cell i
+
+            if (seq_rm(i, seq_id)) {
+                res = std::min(res, i);
+            }
+        }
+
+        return res;
     }
 
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)

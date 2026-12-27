@@ -459,6 +459,14 @@ Each n-gram implementation has its own parameter:
 - `--spec-ngram-map-k-min-hits` for `ngram-map-k`
 - `--spec-ngram-map-k4v-min-hits` for `ngram-map-k4v`
 
+## Environment Variables for Comparisons
+
+Each of these brings back the older behaviour when set to `1`. They are read once.
+
+| Variable | Older behaviour | Same text with both |
+|---|---|---|
+| `LLAMA_KV_SEQ_RM_RANGE_DISABLE` | Removing tokens from a sequence, e.g. rejected drafts, scans all used K/V cells instead of only the ones in the range | yes |
+
 ## Statistics
 Each speculative decoding implementation prints statistics.
 

@@ -550,15 +550,22 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
         uint32_t new_head = cells.size();
 
-        // cells outside the used range are empty
-        for (uint32_t i = cells.used_min(), i_end = cells.used_max_p1(); i < i_end; ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
-            }
+        // LLAMA_KV_SEQ_RM_RANGE_DISABLE=1: scan all used cells instead of only those of the range
+        static const bool scan = [] { const char * e = getenv("LLAMA_KV_SEQ_RM_RANGE_DISABLE"); return e && atoi(e) != 0; }();
 
-            if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-                if (new_head == cells.size()) {
-                    new_head = i;
+        if (!scan) {
+            new_head = cells.seq_rm_range(seq_id, p0, p1);
+        } else {
+            // cells outside the used range are empty
+            for (uint32_t i = cells.used_min(), i_end = cells.used_max_p1(); i < i_end; ++i) {
+                if (!cells.pos_in(i, p0, p1)) {
+                    continue;
+                }
+
+                if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+                    if (new_head == cells.size()) {
+                        new_head = i;
+                    }
                 }
             }
         }
