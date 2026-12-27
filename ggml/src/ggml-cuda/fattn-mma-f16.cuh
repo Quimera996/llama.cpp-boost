@@ -501,30 +501,44 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
     }
 }
 
+// Store (u - offset)*d for the 4 bytes u of a word as 2 half2, with the bits of the F32 product rounded to half:
+// the half with the bits 0x6400 | u is 1024 + u, taking off 1024 + offset is exact, and the one multiplication rounds the exact product.
+// The build flag -DGGML_CUDA_FA_DEQUANT_F32 brings back the F32 arithmetic (a runtime switch would double all q4_0/q8_0 kernels).
+template<int offset>
+static __device__ __forceinline__ void flash_attn_ext_f16_store_u8x4(half2 * const __restrict__ dst, const uint32_t u, const half d) {
+#ifdef GGML_CUDA_FA_DEQUANT_F32
+    const float df = __half2float(d);
+    dst[0] = __floats2half2_rn(df*(float((u      ) & 0xFF) - offset), df*(float((u >>  8) & 0xFF) - offset));
+    dst[1] = __floats2half2_rn(df*(float((u >> 16) & 0xFF) - offset), df*(float((u >> 24)       ) - offset));
+#else
+    const uint32_t u01 = __byte_perm(u, 0x64646464, 0x4140);
+    const uint32_t u23 = __byte_perm(u, 0x64646464, 0x4342);
+    const half2 off = make_half2(1024.0f + offset, 1024.0f + offset);
+    const half2 d2  = make_half2(d, d);
+    dst[0] = (*(const half2 *) &u01 - off)*d2;
+    dst[1] = (*(const half2 *) &u23 - off)*d2;
+#endif // GGML_CUDA_FA_DEQUANT_F32
+}
+
 // Dequantize one q4_0 block (32 weights) given its scale and the 16 nibble bytes as 4 words, store 16 half2.
-// Same arithmetic as dequantize_q4_0 -> half, so the tile is bit-identical to a to_fp16 pass over the cache.
+// Same values as dequantize_q4_0 -> half, so the tile is bit-identical to a to_fp16 pass over the cache.
 static __device__ __forceinline__ void flash_attn_ext_f16_store_q4_0_block(
-        half2 * const __restrict__ dst, const float d, const uint32_t q0, const uint32_t q1, const uint32_t q2, const uint32_t q3) {
+        half2 * const __restrict__ dst, const half d, const uint32_t q0, const uint32_t q1, const uint32_t q2, const uint32_t q3) {
     const uint32_t q[4] = {q0, q1, q2, q3};
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
-        const uint32_t v = q[m];
         // low nibbles are weights 4m..4m+3, high nibbles are weights 16+4m..16+4m+3
-        dst[    2*m    ] = __floats2half2_rn(d*(float(int((v      ) & 0xF)) - 8.0f), d*(float(int((v >>  8) & 0xF)) - 8.0f));
-        dst[    2*m + 1] = __floats2half2_rn(d*(float(int((v >> 16) & 0xF)) - 8.0f), d*(float(int((v >> 24) & 0xF)) - 8.0f));
-        dst[8 + 2*m    ] = __floats2half2_rn(d*(float(int((v >>  4) & 0xF)) - 8.0f), d*(float(int((v >> 12) & 0xF)) - 8.0f));
-        dst[8 + 2*m + 1] = __floats2half2_rn(d*(float(int((v >> 20) & 0xF)) - 8.0f), d*(float(int((v >> 28) & 0xF)) - 8.0f));
+        flash_attn_ext_f16_store_u8x4<8>(dst + 2*m,     (q[m]     ) & 0x0F0F0F0F, d);
+        flash_attn_ext_f16_store_u8x4<8>(dst + 2*m + 8, (q[m] >> 4) & 0x0F0F0F0F, d);
     }
 }
 
 // Dequantize one q8_0 block (32 weights) given its scale and the 32 int8 bytes as 8 words, store 16 half2.
 static __device__ __forceinline__ void flash_attn_ext_f16_store_q8_0_block(
-        half2 * const __restrict__ dst, const float d, const uint32_t * const __restrict__ q) {
+        half2 * const __restrict__ dst, const half d, const uint32_t * const __restrict__ q) {
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        const uint32_t v = q[m];
-        dst[2*m    ] = __floats2half2_rn(d*float(int(int8_t(v & 0xFF))), d*float(int(int8_t((v >>  8) & 0xFF))));
-        dst[2*m + 1] = __floats2half2_rn(d*float(int(int8_t((v >> 16) & 0xFF))), d*float(int(int8_t((v >> 24) & 0xFF))));
+        flash_attn_ext_f16_store_u8x4<128>(dst + 2*m, q[m] ^ 0x80808080, d); // int8 q as the byte q + 128
     }
 }
 
@@ -568,16 +582,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
 
             if constexpr (type_KV == GGML_TYPE_Q4_0) {
                 // block 0: d = bytes 0-1, qs = bytes 2-17. block 1: d = bytes 18-19, qs = bytes 20-35 (= w5..w8).
-                const float d0 = __half2float(__ushort_as_half((unsigned short) (w[0] & 0xFFFF)));
-                const float d1 = __half2float(__ushort_as_half((unsigned short) (w[4] >> 16)));
+                const half d0 = __ushort_as_half((unsigned short) (w[0] & 0xFFFF));
+                const half d1 = __ushort_as_half((unsigned short) (w[4] >> 16));
                 flash_attn_ext_f16_store_q4_0_block(buf, d0,
                     __byte_perm(w[0], w[1], 0x5432), __byte_perm(w[1], w[2], 0x5432),
                     __byte_perm(w[2], w[3], 0x5432), __byte_perm(w[3], w[4], 0x5432));
                 flash_attn_ext_f16_store_q4_0_block(buf + bs/2, d1, w[5], w[6], w[7], w[8]);
             } else {
                 // block 0: d = bytes 0-1, qs = bytes 2-33. block 1: d = bytes 34-35, qs = bytes 36-67 (= w9..w16).
-                const float d0 = __half2float(__ushort_as_half((unsigned short) (w[0] & 0xFFFF)));
-                const float d1 = __half2float(__ushort_as_half((unsigned short) (w[8] >> 16)));
+                const half d0 = __ushort_as_half((unsigned short) (w[0] & 0xFFFF));
+                const half d1 = __ushort_as_half((unsigned short) (w[8] >> 16));
                 uint32_t q0[8];
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
