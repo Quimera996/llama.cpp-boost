@@ -1,4 +1,5 @@
 #include "llama-sampler.h"
+#include "llama-sampler-vec.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -269,13 +270,21 @@ static void llama_log_softmax(float * array, size_t size) {
 }
 */
 
-// the max logit as the loop `max_l = std::max(max_l, data[i].logit)` over i = 1 .. size - 1 returns it, from 8 independent running maxima
-// (a < b ? b : a) skips a NaN like the loop does, a NaN at data[0] stays the result, and equal non-NaN floats are the same bits except +0 and -0, so a zero result is recomputed with the loop
-static float llama_token_data_max_logit(const llama_token_data * data, size_t size) {
+#ifdef LLAMA_SAMPLER_VEC
+// LLAMA_SAMPLER_DISABLE_VEC_DIST with any value, even 0 (like the other switches here), turns the vector passes of llama-sampler-vec.h off
+static bool llama_sampler_vec_on() {
+    static const bool on = getenv("LLAMA_SAMPLER_DISABLE_VEC_DIST") == nullptr && llama_sampler_cpu_avx();
+    return on;
+}
+#endif
+
+// the max logit as the loop `max_l = std::max(max_l, data[i].logit)` over i = 0 .. size - 1 returns it, from 8 independent running maxima
+// (a < b ? b : a) skips a NaN like the loop does, a NaN passed as max_l stays the result, and equal non-NaN floats are the same bits except +0 and -0, so a zero result is recomputed with the loop
+// n_vec, if not null, receives the number of candidates the vector pass handled
+static float llama_token_data_max_logit(float max_l, const llama_token_data * data, size_t size, size_t * n_vec = nullptr) {
     static const bool disabled = getenv("LLAMA_SAMPLER_DISABLE_FAST_DIST") != nullptr;
-    float max_l = data[0].logit;
     if (disabled || size < 64 || std::isnan(max_l)) {
-        for (size_t i = 1; i < size; ++i) {
+        for (size_t i = 0; i < size; ++i) {
             max_l = std::max(max_l, data[i].logit);
         }
         return max_l;
@@ -284,7 +293,17 @@ static float llama_token_data_max_logit(const llama_token_data * data, size_t si
     for (int j = 0; j < 8; ++j) {
         m[j] = max_l;
     }
-    size_t i = 1;
+    size_t i = 0;
+#ifdef LLAMA_SAMPLER_VEC
+    if (llama_sampler_vec_on()) {
+        i = llama_sampler_vec_max(data, size, m);
+        if (n_vec) {
+            *n_vec = i;
+        }
+    }
+#else
+    GGML_UNUSED(n_vec);
+#endif
     for (; i + 8 <= size; i += 8) {
         for (int j = 0; j < 8; ++j) {
             m[j] = std::max(m[j], data[i + j].logit);
@@ -298,7 +317,7 @@ static float llama_token_data_max_logit(const llama_token_data * data, size_t si
         r = std::max(r, m[j]);
     }
     if (r == 0.0f) {
-        for (size_t k = 1; k < size; ++k) {
+        for (size_t k = 0; k < size; ++k) {
             max_l = std::max(max_l, data[k].logit);
         }
         return max_l;
@@ -444,7 +463,7 @@ static void llama_sampler_softmax_impl(llama_token_data_array * cur_p, bool do_s
 
     float max_l = cur_p->data[0].logit;
     if (!cur_p->sorted) {
-        max_l = llama_token_data_max_logit(cur_p->data, cur_p->size);
+        max_l = llama_token_data_max_logit(max_l, cur_p->data + 1, cur_p->size - 1);
     }
 
     float cum_sum = 0.0f;
@@ -1283,6 +1302,9 @@ struct llama_sampler_dist : public llama_sampler_backend {
     // running sums of the probabilities at every DIST_PREFIX_BLOCK-th candidate, scratch of llama_sampler_dist_apply
     std::vector<double> buf_prefix;
 
+    // how many candidates the vector passes handled in the last llama_sampler_dist_apply: maximum, division
+    size_t n_vec[2];
+
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniforms and backend_transactional belong to the current sampling graph
         seed_cur                  = src.seed_cur;
@@ -1320,10 +1342,12 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
 
     static const bool fast_disabled = getenv("LLAMA_SAMPLER_DISABLE_FAST_DIST") != nullptr;
 
+    ctx->n_vec[0] = ctx->n_vec[1] = 0;
+
     // max logit for numerical stability
     float max_l = cur_p->data[0].logit;
     if (!cur_p->sorted) {
-        max_l = llama_token_data_max_logit(cur_p->data, cur_p->size);
+        max_l = llama_token_data_max_logit(max_l, cur_p->data + 1, cur_p->size - 1, &ctx->n_vec[0]);
     }
 
     if (!fast_disabled) {
@@ -1389,7 +1413,13 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         }
 
         // normalize probs
-        for (size_t i = 0; i < n; ++i) {
+        size_t i = 0;
+#ifdef LLAMA_SAMPLER_VEC
+        if (n >= 64 && llama_sampler_vec_on()) {
+            i = ctx->n_vec[1] = llama_sampler_vec_div(cur_p->data, n, sum_cum);
+        }
+#endif
+        for (; i < n; ++i) {
             cur_p->data[i].p /= sum_cum;
         }
 
@@ -1636,8 +1666,18 @@ struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
             /* .n_backend_draws_committed = */ 0,
             /* .inp_uniforms              = */ {},
             /* .buf_prefix                = */ {},
+            /* .n_vec                     = */ {},
         }
     );
+}
+
+const double * llama_sampler_dist_testing(const struct llama_sampler * smpl, size_t * n_sums, size_t * n_vec) {
+    GGML_ASSERT(smpl->iface == &llama_sampler_dist_i);
+    const auto * ctx = (const llama_sampler_dist *) smpl->ctx;
+    *n_sums  = ctx->buf_prefix.size();
+    n_vec[0] = ctx->n_vec[0];
+    n_vec[1] = ctx->n_vec[1];
+    return ctx->buf_prefix.data();
 }
 
 void llama_sampler_backend_begin(llama_sampler * sampler) {
@@ -1985,10 +2025,7 @@ static void llama_sampler_min_p_apply(struct llama_sampler * smpl, llama_token_d
     if (!cur_p->sorted) {
         std::vector<llama_token_data> filtered_tokens;
 
-        float max_logit = -FLT_MAX;
-        for (size_t i = 0; i < cur_p->size; ++i) {
-            max_logit = std::max(max_logit, cur_p->data[i].logit);
-        }
+        const float max_logit = llama_token_data_max_logit(-FLT_MAX, cur_p->data, cur_p->size);
         const float min_logit = max_logit + logf(ctx->p); // min logit for p_i >= p * p_max
 
         for (size_t i = 0; i < cur_p->size; ++i) {

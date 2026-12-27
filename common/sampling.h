@@ -34,6 +34,10 @@
 
 struct common_sampler;
 
+// dst[i] = { i, logits[i], 0.0f } for i < n: the candidate array of the whole vocabulary
+// returns how many of them were filled with vector instructions (for tests/test-sampler-dist-vec.cpp)
+size_t common_fill_candidates(llama_token_data * dst, const float * logits, size_t n);
+
 // llama_sampler API overloads
 
 // note: can mutate params in some cases

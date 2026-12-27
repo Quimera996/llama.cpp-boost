@@ -38,6 +38,10 @@ struct llama_sampler_chain {
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
+// for tests/test-sampler-dist-vec.cpp (exported, so that it links against a Windows DLL): what the last llama_sampler_apply of a dist sampler on 2 or more candidates did
+// returns the running sums before every 64th candidate and the total (n_sums of them); n_vec[0], n_vec[1]: the candidates the vector maximum and the vector division handled
+LLAMA_API const double * llama_sampler_dist_testing(const struct llama_sampler * smpl, size_t * n_sums, size_t * n_vec);
+
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,
         float   dry_base,

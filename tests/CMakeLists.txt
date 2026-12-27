@@ -230,6 +230,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
 endif()
 
+# the vector passes of the samplers against scalar loops, with them on and off (--bench is run by hand)
+llama_build_and_test(test-sampler-dist-vec.cpp  LABEL behavior)
+llama_test(test-sampler-dist-vec  NAME test-sampler-dist-vec-off  LABEL behavior)
+set_property(TEST test-sampler-dist-vec-off PROPERTY ENVIRONMENT "LLAMA_SAMPLER_DISABLE_VEC_DIST=1")
+
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)

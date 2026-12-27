@@ -74,3 +74,11 @@ From 8,192 cells on, the number of blocks follows from the card: four times as m
 |---|---|---|
 | `GGML_CUDA_BANDED_VEC_BLOCKS_PER_SM` | 2 below 8,192 cells, then automatic | a fixed number of blocks per SM, 1 to 64 |
 | `GGML_CUDA_BANDED_VEC_WAVES` | 4 | how many times the SMs are filled in the automatic grid, 1 to 64 |
+
+## Sampling from the full distribution with MSVC
+
+With top-k 0 and top-p 1.0 the sampler works through the whole vocabulary for every token. With MSVC on x86-64 the maximum, the division and the filling of the candidate list use vector instructions. Every probability has the same bits. Other compilers get the same code with `-DCMAKE_CXX_FLAGS=-DLLAMA_SAMPLER_FORCE_VEC`.
+
+| Variable | Effect |
+|---|---|
+| `LLAMA_SAMPLER_DISABLE_VEC_DIST` | with any value, even 0: the scalar loops |
