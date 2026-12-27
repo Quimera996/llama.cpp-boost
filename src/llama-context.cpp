@@ -667,6 +667,8 @@ llama_context::llama_context(
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
         }
+
+        model.log_context_hints(cparams, params.type_k, params.type_v);
     }
 
     // Initialize the full vocabulary token ids for backend samplers.

@@ -1024,6 +1024,15 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t chunk = GGML_PAD((n_kv + n_chunks - 1)/n_chunks, tile);
     n_chunks = (n_kv + chunk - 1)/chunk;
 
+    // one log line per backend context: for q4_0 K and V and for the other types, for one query and for more
+    const bool     q4      = k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
+    const uint64_t log_bit = uint64_t(1) << (17 + (q4 ? 0 : 2) + (n_q == 1 ? 0 : 1));
+    if ((ctx.logged_once & log_bit) == 0) {
+        ctx.logged_once |= log_bit;
+        GGML_LOG_INFO("%s: banded decode kernel, K %s, V %s, %d queries, %d cells in %d chunks\n", __func__,
+                ggml_type_name(k->type), ggml_type_name(v->type), (int) n_q, (int) n_kv, (int) n_chunks);
+    }
+
     const int64_t n_rows = n_q*q->ne[2]*q->ne[3];
     ggml_cuda_pool_alloc<float> part(ctx.pool());
     if (n_chunks > 1) {

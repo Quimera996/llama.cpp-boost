@@ -16794,6 +16794,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, n_q, 4096, 1280, 3, kv_type, GGML_TYPE_F32, 2, true));
         }
     }
+    // q4_0 decode over a long chat (Inkling-2-Mini shape): many chunks of cells for each KV head, also in the layout of the cache
+    for (int64_t n_kv : { 16384, 47104 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, 1, n_kv, 1280, 3, GGML_TYPE_Q4_0, GGML_TYPE_F32, 2));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_banded_layout(128, 24, 8, 1, 16384, 1280, 3, GGML_TYPE_Q4_0, GGML_TYPE_F32, 2, true));
     // the other cache types and mixed K/V, read in place by the decode kernel up to 32 queries
     for (auto [kt, vt] : std::vector<std::pair<ggml_type, ggml_type>>{
              { GGML_TYPE_Q4_1, GGML_TYPE_Q4_1 }, { GGML_TYPE_Q5_0, GGML_TYPE_Q5_0 }, { GGML_TYPE_Q5_1, GGML_TYPE_Q5_1 },
@@ -17391,6 +17396,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, n_q, true, true, 0, 0, GGML_PREC_F32, kv_type, kv_type));
                 }
             }
+            // q4_0, one token, every cell visible: the banded decode kernel (with its merge) beside the dense attention with the
+            // indexed bias, the two ops that the Inkling 2 graph chooses between (LLAMA_INKLING_BANDED_Q4_MIN_KV)
+            test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, 1, kv, 1280, 1, GGML_TYPE_Q4_0, GGML_TYPE_F32, 2));
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, 1, 1, 1025, false, true, GGML_TYPE_Q4_0, 0.0f, false, true));
         }
     }
 

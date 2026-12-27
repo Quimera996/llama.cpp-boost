@@ -1547,6 +1547,7 @@ struct inkling2_log {
     int  n_stacked_attn  = -1;    // see llama_model_inkling2::post_load_data
     int  loop_ctrl_fused = 0;     // see loop_ctrl_fused_form
     bool rel_bias_fused  = false; // the first relative-position bias (ggml_cuda_try_fuse_rel_bias)
+    bool kernel_q4       = false; // the first run of the banded decode kernel for one token over q4_0 K and V (fattn_banded_vec_launch)
 };
 
 // Inkling 2 with Q8_0 attention projections: on CUDA and Metal the loader stacks those of a layer (llama_model_inkling2::post_load_data)
@@ -2066,10 +2067,11 @@ static kv_q4_run run_kv_q4(llama_model * model, const std::vector<llama_token> &
 }
 
 // Inkling 2 with q4_0 K and V, heads of size 128 and 3 Q heads per K/V head, on CUDA or on the CPU:
-// a ubatch of 4 tokens takes the banded attention in every layer when the F16 copy of the cache, which the dense attention makes on
-// CUDA, is over LLAMA_INKLING_DENSE_COPY_MAX_MIB. This is a choice for layers on CUDA. On the CPU it is made with
-// LLAMA_INKLING_AS_CUDA, which tests the graph without a CUDA device.
-// The banded path must give what the dense one gives, batch by batch over one reused graph, with the cells in the order of the
+// - a decode step takes the banded attention in the full-attention layers from LLAMA_INKLING_BANDED_Q4_MIN_KV cells on
+// - a ubatch of 4 tokens takes the banded attention in every layer when the F16 copy of the cache, which the dense attention makes
+//   on CUDA, is over LLAMA_INKLING_DENSE_COPY_MAX_MIB
+// Both are choices for layers on CUDA. On the CPU they are made with LLAMA_INKLING_AS_CUDA, which tests the graph without a CUDA device.
+// The banded path must give what the dense one gives, token by token over one reused graph, with the cells in the order of the
 // positions and also after a hole and a context shift (the banded attention then takes the positions of the cells).
 //
 // The paths are compared over the last tokens, after a prompt that fills the memory in the same way for both. Their outputs are
@@ -2090,13 +2092,15 @@ static kv_q4_run run_kv_q4(llama_model * model, const std::vector<llama_token> &
 // - the logits must match to nmse_logits, nmse_logits_q or nmse_logits_cuda. On the CPU that is below what a bias at a wrong distance
 //   gives, on CUDA only a backstop for larger errors: the checks above find a wrong distance there
 // - after each batch the banded run takes the memory of the dense one, so that every batch starts from the same bytes
+// kernel_q4: set by the log callback when the CUDA decode kernel runs for one token over q4_0 K and V, once in each context
 // returns what is wrong, empty if nothing
 static std::string check_kv_q4(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
-        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool verbose) {
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, bool & kernel_q4, const bool verbose) {
+    const char * env_min_kv  = "LLAMA_INKLING_BANDED_Q4_MIN_KV";
     const char * env_as_cuda = "LLAMA_INKLING_AS_CUDA";
     const char * env_copy    = "LLAMA_INKLING_DENSE_COPY_MAX_MIB";
     // the user chose the paths
-    for (const char * name : { env_as_cuda, env_copy, "LLAMA_INKLING_DENSE_NMAX", "LLAMA_INKLING_DENSE_KV_MAX", "LLAMA_INKLING_BANDED_POS" }) {
+    for (const char * name : { env_min_kv, env_as_cuda, env_copy, "LLAMA_INKLING_DENSE_NMAX", "LLAMA_INKLING_DENSE_KV_MAX", "LLAMA_INKLING_BANDED_POS" }) {
         if (getenv(name) != nullptr) {
             LOG("\ncheck_kv_q4: skipped, %s is set and chooses the attention paths\n", name);
             return "";
@@ -2106,7 +2110,8 @@ static std::string check_kv_q4(const llm_arch arch, const bool looped, const std
     // a large bias and large sinks, so that the logits show them too
     llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 400.0f, 16.0f);
 
-    // the visits of all layers, see get_gguf_ctx
+    // the visits of the full-attention layers and of all layers, see get_gguf_ctx
+    const int n_full  = arch == LLM_ARCH_INKLING2_LOOP ? 3 : looped ? 2 : 1;
     const int n_visit = arch == LLM_ARCH_INKLING2_LOOP ? 6 : looped ? 4 : 3;
 
     // The test model: K.Q is below 0.01, the bias is within 5 and the sinks within 10 or so, and the attention is spread over many
@@ -2361,8 +2366,32 @@ static std::string check_kv_q4(const llm_arch arch, const bool looped, const std
     for (const uint32_t n_hole : { 0, 16 }) {
         const std::string layout = n_hole ? "a hole and a shift, " : "";
 
-        // 4 tokens: dense by default, the copy of 256 cells is small; no copy allowed: banded in every layer
+        // one token. The cache of 256 cells is below and at the threshold; never: the reference
         kv_q4_run ref;
+        for (const char * min_kv : { "-1", "257", "256" }) {
+            const bool banded = atoi(min_kv) == 256;
+            kernel_q4 = false;
+            kv_q4_run run;
+            {
+                const env_guard guard(env_min_kv, min_kv);
+                run = run_kv_q4(model.get(), tokens, n_prompt, 1, n_hole, ref.batches.empty() ? nullptr : &ref);
+            }
+            if (ref.batches.empty()) {
+                ref = run;
+            }
+            const std::string name = layout + "one token, banded from " + min_kv + " cells";
+            const std::string err  = compare(name, ref, run, banded ? n_full : 0);
+            if (!err.empty()) {
+                return err;
+            }
+            // the kernel must run when the graph is banded, and only then
+            if (cuda && kernel_q4 != banded && !no_vec) {
+                return name + ": the banded decode kernel " + (banded ? "did not run" : "ran");
+            }
+        }
+
+        // 4 tokens: dense by default, the copy of 256 cells is small; no copy allowed: banded in every layer
+        ref = {};
         for (const char * copy_max : { (const char *) nullptr, "0" }) {
             kv_q4_run run;
             {
@@ -2623,6 +2652,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         sscanf(text, "post_load_data: stacked the attention projections of %d layers", &ud->n_stacked_attn);
         ud->loop_ctrl_fused |= parse_loop_ctrl_fused(text);
         ud->rel_bias_fused  |= strstr(text, "relative-position bias fused") != nullptr;
+        ud->kernel_q4       |= strstr(text, "banded decode kernel, K q4_0, V q4_0, 1 queries") != nullptr;
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -2945,7 +2975,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 }
                             };
                             if (cuda || reg == "CPU") {
-                                add_err("check_kv_q4", check_kv_q4(arch, looped, dc.devs, cuda, tokens, seed, stdev, info));
+                                add_err("check_kv_q4", check_kv_q4(arch, looped, dc.devs, cuda, tokens, seed, stdev, ud.kernel_q4, info));
                             }
 
                             // the relative-position bias of a dense attention on CUDA: one chain per visit, for one token and for two.

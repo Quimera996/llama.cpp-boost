@@ -57,3 +57,11 @@ The dense attention kernel for 2 to 8 tokens reads F16 only and makes an F16 cop
 | `LLAMA_INKLING_DENSE_KV_MAX` | not set | the largest chat in cells for which a small batch stays dense. If it is set, the limit in MiB is not used, and a long chat can run out of device memory |
 | `LLAMA_INKLING_DENSE_NMAX` | 8 | the largest batch that may take the dense kernel |
 | `LLAMA_INKLING_BANDED_BIAS_TF32=N` | 0 | batches of N tokens or more have the bias product with the TF32 precision of cuBLAS, 1: all batches |
+
+## Banded attention for q4_0 in long chats
+
+From 32,768 cells of chat on, a decode step over a q4_0/q4_0 cache takes the banded kernel, which reads each K/V row once and not once per query head. This needs a context with one sequence: **start the server with `-np 1`**. With more slots the answers are as good, but long chats stay slower, and the server logs a warning.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LLAMA_INKLING_BANDED_Q4_MIN_KV` | 32768 | the chat size in cells from which the banded kernel is used, 0: always, negative: never. Read at each graph build |

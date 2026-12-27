@@ -1086,6 +1086,9 @@ struct llama_model {
     // the layer whose weights layer il uses (looped layers share the weights of their first visit)
     virtual int32_t layer_weights(int32_t il) const { return il; }
 
+    // optional, runs once per context, after flash attention is resolved: log the settings that keep a faster path off
+    virtual void log_context_hints(const llama_cparams & /*cparams*/, ggml_type /*type_k*/, ggml_type /*type_v*/) const {}
+
     // layers that hold weights: the unit of n_gpu_layers and of the device splits
     uint32_t n_layer_weights() const;
 

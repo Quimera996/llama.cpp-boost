@@ -2724,6 +2724,7 @@ struct llama_model_inkling2 : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     void post_load_data() override;
+    void log_context_hints(const llama_cparams & cparams, ggml_type type_k, ggml_type type_v) const override;
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
@@ -2796,7 +2797,7 @@ struct llama_model_inkling2 : public llama_model_base {
         // banded flash attention for layer il on its device and cache
         bool use_banded(int il, bool swa);
         std::vector<std::pair<std::pair<bool, ggml_backend_dev_t>, bool>> banded_dev_ok;
-        // single-token ubatch over a cache type that the dense path converts to F16 whole
+        // single-token ubatch over a cache type that the dense path converts to F16 whole, or over a long q4_0 cache
         bool decode_banded = false;
         // LLAMA_INKLING_AS_CUDA: every layer takes the graph choices of a layer on CUDA
         bool all_as_cuda = false;

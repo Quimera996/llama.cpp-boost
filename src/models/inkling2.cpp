@@ -39,6 +39,15 @@ static constexpr int64_t n_kv_dense_max     = INT64_MAX;
 // if set, is the limit in cells for every cache type
 static constexpr int64_t n_dense_copy_max = int64_t(32) << 20;
 
+// q4_0 K and V: a decode step over at least this many cells takes the banded attention in the full-attention layers on
+// CUDA. Dense FA reads q4_0 in place, but with one block per Q head: each K/V row is read and unpacked once per Q head
+// of its GQA group (3 times for Inkling 2 Mini). The banded decode kernel reads it once per group. The banded path has
+// two more kernels per layer (the row gather of the shifted bias, the merge of the chunks) and was about 30% slower at
+// short context (unslothai/llama.cpp#386), so short chats stay dense. At 32K cells its op time was lower with a
+// quantized cache (B200, q8_0: 56 us against 87 us, unslothai/llama.cpp commit 566ef55ac); q4_0 was not measured there.
+// LLAMA_INKLING_BANDED_Q4_MIN_KV overrides the cells: 0 for every length, negative for never
+static constexpr int64_t n_kv_banded_q4_min = 32768;
+
 static int64_t inkling2_env_i64(const char * name, int64_t def) {
     const char * env = getenv(name);
     return env == nullptr ? def : std::max<int64_t>(0, atoll(env));
@@ -62,6 +71,20 @@ static int64_t inkling2_dense_kv_max(int64_t n_copy_cell) {
     const char *  env        = getenv("LLAMA_INKLING_DENSE_COPY_MAX_MIB");
     const int64_t n_copy_max = env == nullptr ? n_dense_copy_max : std::clamp<int64_t>(atoll(env), 0, INT64_MAX >> 20) << 20;
     return n_copy_max/n_copy_cell;
+}
+
+// read at each graph build, so that a test can change it
+static int64_t inkling2_banded_q4_min_kv() {
+    const char *  env = getenv("LLAMA_INKLING_BANDED_Q4_MIN_KV");
+    const int64_t v   = env == nullptr ? n_kv_banded_q4_min : atoll(env);
+    return v < 0 ? INT64_MAX : v;
+}
+
+// the cache types that dense CUDA FA converts to F16 whole at every decode step
+static bool inkling2_kv_converted(ggml_type tk, ggml_type tv) {
+    return tk == tv ?
+        tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
+        tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16);
 }
 
 // LLAMA_INKLING_AS_CUDA=1: every layer takes the graph choices that are made for a layer on CUDA only: the banded decode
@@ -395,6 +418,24 @@ void llama_model_inkling2::post_load_data() {
             __func__, n_stacked, n_layer - n_stacked);
 }
 
+// the banded decode step (decode_banded in build_inputs) needs a context of one sequence: say so where nothing else keeps it off
+void llama_model_inkling2::log_context_hints(const llama_cparams & cparams, ggml_type type_k, ggml_type type_v) const {
+    const bool q4_banded = type_k == GGML_TYPE_Q4_0 && type_v == GGML_TYPE_Q4_0 && (int64_t) cparams.n_ctx >= inkling2_banded_q4_min_kv();
+    if (cparams.n_seq_max == 1 || !cparams.flash_attn || !(inkling2_kv_converted(type_k, type_v) || q4_banded)) {
+        return;
+    }
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        const uint32_t     hd  = hparams.n_embd_head_k(il);
+        ggml_backend_dev_t dev = dev_layer(il);
+        if (!hparams.is_swa(il) && (hd == 64 || hd == 128) && dev &&
+                (env_as_cuda() || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0)) {
+            LLAMA_LOG_WARN("%s: n_seq_max = %u turns off the faster decoding of long chats with a %s / %s KV cache, use -np 1 to turn it on\n",
+                    __func__, cparams.n_seq_max, ggml_type_name(type_k), ggml_type_name(type_v));
+            return;
+        }
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -620,14 +661,12 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     // banded FA. Ubatches of 2 to n_tokens_banded_min tokens (drafts, prompt tails) span the padded n_kv, which changes
     // only every 256 cells, so that their graph is reused. A decode step stays dense: the FA vec kernel is faster there,
     // and the reserved tg graph (one token over the whole cache) holds its bias, except with a cache type that dense
-    // CUDA FA converts to F16 whole every step (it reads F16 / BF16 / q8_0 / q4_0 in place): then the full-attention
-    // layers of a single-sequence context take the banded kernel
+    // CUDA FA converts to F16 whole every step (it reads F16 / BF16 / q8_0 / q4_0 in place), or with q4_0 over a long
+    // chat (n_kv_banded_q4_min): then the full-attention layers of a single-sequence context take the banded kernel
     const auto * base = attn->mctx->get_base();
     const ggml_type tk = base->type_k();
     const ggml_type tv = base->type_v();
-    const bool kv_converted = tk == tv ?
-        tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
-        tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16);
+    const bool kv_converted = inkling2_kv_converted(tk, tv);
     all_as_cuda = llama_model_inkling2::env_as_cuda();
     // the values per cell of the K and V that the full-attention layers on CUDA read: of the widest such layer, 0 if none
     int64_t n_k_cuda = 0;
@@ -638,7 +677,11 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
             n_v_cuda = std::max<int64_t>(n_v_cuda, hparams.n_embd_v_gqa(il));
         }
     }
-    decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && kv_converted;
+    // q4_0: only where a full-attention layer runs on CUDA, the other backends keep their dense graph. The padded n_kv
+    // is part of can_reuse(), so a reused graph made the same choice
+    const bool q4_banded = tk == GGML_TYPE_Q4_0 && tv == GGML_TYPE_Q4_0 && n_k_cuda > 0 &&
+        (int64_t) base->get_n_kv() >= inkling2_banded_q4_min_kv();
+    decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && (kv_converted || q4_banded);
     // a few-token ubatch (speculative verify, prompt tails) over a short enough cache stays dense too: the FA tile
     // kernel with the indexed bias beats the banded op plus its merge there. n_kv is part of can_reuse(), so a reused
     // graph made the same choice
