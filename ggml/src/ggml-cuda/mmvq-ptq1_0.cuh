@@ -259,8 +259,9 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
 // count.
 // ---------------------------------------------------------------------------
 
-// rows_per_cta: fill whole 128-thread iterations where possible, within the shared memory budget
-static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int ncols_dst, const int nrows_x, const int rows_per_item) {
+// rows_per_cta: fill whole iterations of the CTA's threads where possible, within the shared memory budget
+static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int ncols_dst, const int nrows_x, const int rows_per_item,
+        const int threads) {
     int rmax = PTQ1_0_PT_SMEM_FLOATS / (ncols_dst * (blocks_per_row + 1));
     rmax = rmax < rows_per_item ? rows_per_item : (rmax > PTQ1_0_PT_MAX_ROWS ? PTQ1_0_PT_MAX_ROWS : rmax);
     rmax -= rmax % rows_per_item;
@@ -268,8 +269,8 @@ static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int n
     double best_util = 0.0;
     for (int r = rows_per_item; r <= rmax; r += rows_per_item) {
         const int items = (r / rows_per_item) * blocks_per_row;
-        const int iters = (items + PTQ1_0_PT_THREADS - 1) / PTQ1_0_PT_THREADS;
-        const double util = (double) items / (double) (iters * PTQ1_0_PT_THREADS);
+        const int iters = (items + threads - 1) / threads;
+        const double util = (double) items / (double) (iters * threads);
         if (util > best_util + 1e-9) {
             best_util = util;
             best = r;
@@ -280,6 +281,28 @@ static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int n
     }
     GGML_UNUSED(nrows_x);
     return best;
+}
+
+// Threads per CTA: 96 where 128 leaves warps without work items in the last iteration and 96 does not (K = 6144 at
+// 2-4 columns, K = 17408 at 2-3). Such a warp waits at the barrier but keeps its registers, so the SM has fewer working warps.
+// One column comes here on Ada only with GGML_CUDA_BATCH_INVARIANT and then gets 96 threads for both K too.
+// With more than 4 columns, or 3-4 and a gate, only 2 CTAs fit on an SM and 96 threads would mean fewer warps: keep 128.
+// The gate kernel for 2 columns fits 4 CTAs like the one without a gate, it keeps 128 because 96 is not measured there.
+// The work items, the partials and the order of the epilogue do not depend on the thread count: same bits.
+// Ada only, not measured elsewhere. GGML_CUDA_DISABLE_PTQ1_PT_96T=1 keeps 128 everywhere.
+static __host__ int ptq1_0_pt_threads(const int blocks_per_row, const int ncols_dst, const int nrows_x, const int rows_per_item,
+        const bool has_gate) {
+    static const bool disabled = ggml_cuda_env_tristate("GGML_CUDA_DISABLE_PTQ1_PT_96T") == 1;
+    if (disabled || has_gate || ncols_dst > 4 || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_ADA_LOVELACE) {
+        return PTQ1_0_PT_THREADS;
+    }
+    // true if the last iteration still has work for the last warp
+    auto all_warps_busy = [&](const int threads) {
+        const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item, threads);
+        const int items        = (rows_per_cta / rows_per_item) * blocks_per_row;
+        return (items - 1) % threads >= threads - WARP_SIZE;
+    };
+    return !all_warps_busy(PTQ1_0_PT_THREADS) && all_warps_busy(96) ? 96 : PTQ1_0_PT_THREADS;
 }
 
 #ifndef PTQ1_0_PT_MINB_34
@@ -314,7 +337,8 @@ static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const in
 // Guard and launcher both call this so a shape that would exceed smpb falls back to the generic kernel.
 static __host__ size_t ptq1_0_pt_smem_bytes(const int blocks_per_row, const int ncols_dst, const int nrows_x,
         const int rows_per_item, const bool has_gate) {
-    const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item);
+    const int threads      = ptq1_0_pt_threads(blocks_per_row, ncols_dst, nrows_x, rows_per_item, has_gate);
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item, threads);
     return (size_t) ncols_dst * rows_per_cta * (blocks_per_row + 1) * sizeof(float) * (has_gate ? 2 : 1);
 }
 
@@ -344,6 +368,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
     const int nblk = ptq1_0_pt_nblk(ncols_x);  // plane stride of the PT layout
     const int row0 = rows_per_cta * blockIdx.x;
     const int tid  = threadIdx.x;
+    const int nthr = blockDim.x;               // 128 or 96, see ptq1_0_pt_threads
 
     // rows this CTA really owns (the last CTA may be short); clamped item rows read the last real row
     const int n_rows_cta = min(rows_per_cta, nrows_x - row0);
@@ -355,7 +380,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
     }
 
     const int n_items = (rows_per_cta / ROWS) * bpr;
-    for (int idx = tid; idx < n_items; idx += PTQ1_0_PT_THREADS) {
+    for (int idx = tid; idx < n_items; idx += nthr) {
         const int rg  = fastdiv((uint32_t) idx, bpr_fd); // row group within the CTA
         const int kbx = idx - rg*bpr;
 
@@ -398,7 +423,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
     // mat-vec's weights into L2 (prefetch.global.L2 keeps the loads off the critical path of this kernel)
     if (pf_ptr != nullptr && (int) blockIdx.x + pf_ctas >= (int) gridDim.x) {
         const char * pf = pf_ptr + (size_t) ((int) blockIdx.x - ((int) gridDim.x - pf_ctas)) * pf_lines_per_cta * 128;
-        for (int i = tid; i < pf_lines_per_cta; i += PTQ1_0_PT_THREADS) {
+        for (int i = tid; i < pf_lines_per_cta; i += nthr) {
 #if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(pf + (size_t) i * 128));
 #else
@@ -415,7 +440,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
         // accumulator path below is faster and can diverge (5080 bisect: 5300cd1).
         const int warp = tid / WARP_SIZE;
         const int lane = tid % WARP_SIZE;
-        for (int w = warp; w < rows_per_cta*ncols; w += PTQ1_0_PT_THREADS / WARP_SIZE) {
+        for (int w = warp; w < rows_per_cta*ncols; w += nthr / WARP_SIZE) {
             const int j   = w / rows_per_cta;
             const int r   = w - j*rows_per_cta;
             const int row = row0 + r;
@@ -472,7 +497,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
     // One thread per (row, column): four interleaved accumulators (k mod 4), then (s0+s1)+(s2+s3).
     // Faster than the warp path (~3% decode). Association depends on column count enough to break
     // MTP-on vs MTP-off identity. GGML_CUDA_BATCH_INVARIANT takes the warp path above.
-    for (int p = tid; p < rows_per_cta*ncols; p += PTQ1_0_PT_THREADS) {
+    for (int p = tid; p < rows_per_cta*ncols; p += nthr) {
         const int j   = fastdiv((uint32_t) p, rpc_fd); // column
         const int r   = p - j*rows_per_cta;             // row within the CTA
         const int row = row0 + r;
@@ -541,11 +566,12 @@ static void mul_mat_vec_ptq1_0_pt_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     const bool has_gate   = fusion.gate != nullptr;
 
-    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, ROWS);
+    const int threads      = ptq1_0_pt_threads(bpr, ncols, nrows_x, ROWS, has_gate);
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, ROWS, threads);
     const uint3 bpr_fd = init_fastdiv_values((uint32_t) bpr);
     const uint3 rpc_fd = init_fastdiv_values((uint32_t) rows_per_cta);
     const dim3 block_nums((nrows_x + rows_per_cta - 1) / rows_per_cta, 1, 1);
-    const dim3 block_dims(PTQ1_0_PT_THREADS, 1, 1);
+    const dim3 block_dims(threads, 1, 1);
 
     const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, nrows_x, ROWS, has_gate);
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, smem, stream);

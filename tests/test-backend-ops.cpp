@@ -9267,6 +9267,41 @@ struct test_mul_mat_vec_fusion : public test_case {
     }
 };
 
+// mat-vec with n columns + residual of the same shape (Bonsai ffn_down and attention output). The CUDA backend fuses the two
+// for PTQ1_0 at 2-4 columns.
+struct test_mul_mat_residual : public test_case {
+    const ggml_type type;
+    const int64_t m; // rows
+    const int64_t n; // columns
+    const int64_t k;
+
+    test_mul_mat_residual(ggml_type type, int64_t m, int64_t n, int64_t k) : type(type), m(m), n(n), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_RESIDUAL";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, m, n, k);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n);
+        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, w, cur), res);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -14264,6 +14299,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         false, 1, 1, false, false, true, false, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 3, 5120, 17408,
         false, 1, 1, false, false, true, false, {1, 1}));
+
+    // PTQ1_0 mat-vec + residual at 2 to 4 columns, with a row tail: K = 40, 48 and 136 blocks. On Ada the last two run with
+    // 96 instead of 128 threads per block (GGML_CUDA_DISABLE_PTQ1_PT_96T)
+    for (int64_t n : {2, 3, 4}) {
+        for (int64_t k : {5120, 6144, 17408}) {
+            for (int64_t m : {67, 5120}) {
+                test_cases.emplace_back(new test_mul_mat_residual(GGML_TYPE_PTQ1_0, m, n, k));
+            }
+        }
+    }
 
     // PTQ1_0 one-column K-block-stationary mat-vec (CUDA, Hopper): at least 4096 rows with a row tail,
     // K = 40, 48 and 136 blocks, plain and with bias / gate / gate + bias fusion
