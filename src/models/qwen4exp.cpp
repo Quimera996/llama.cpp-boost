@@ -860,7 +860,7 @@ public:
         bool res = true;
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
+        res &= pool_mask->ne[0]  == mctx->get_n_kpool(in_place);
         res &= regular           == (n_group > 0 && mctx->get_kpool_regular());
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
@@ -892,8 +892,15 @@ public:
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
+    // whether the indexer reads the pooled keys in the cache instead of an F32 copy of all of them
+    // the values are the same: tested bit for bit with F16, Q8_0 and Q4_0 K/V, the other types only have the conversion of the op
+    static bool pools_in_place() {
+        const char * env = getenv("LLAMA_QSA_POOL_VIEW_DISABLE");
+        return env == nullptr || atoi(env) == 0;
+    }
+
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
-    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
+    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key, null if in_place
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
@@ -901,6 +908,7 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * score_scale   = nullptr; // F32 [1]              weight of every indexer head, only with in_place
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -909,6 +917,7 @@ public:
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
     bool     regular = false; // the graph computes pool_cells and pool_idxs, see llama_memory_hybrid_idx::kpool_is_regular
+    bool     in_place = false; // see pools_in_place, only with regular
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -916,19 +925,26 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     GGML_ASSERT(mctx_idx != nullptr);
 
     const uint32_t kpool  = hparams.indexer_kpool;
-    const uint32_t n_pool = mctx_hyb->get_n_kpool();
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
     // the row lists skip the picks without a score, so the tables need no marks for the unused pools
-    inp->regular = inp->n_group > 0 && mctx_hyb->get_kpool_regular();
+    inp->regular  = inp->n_group > 0 && mctx_hyb->get_kpool_regular();
+    inp->in_place = inp->regular && llm_graph_input_kpool::pools_in_place();
+
+    const uint32_t n_pool = mctx_hyb->get_n_kpool(inp->in_place);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (inp->regular) {
-        // the last member of each pool, the unused pools may be past the end of the cache: they may read any row, the mask drops them
-        ggml_tensor * last = ggml_clamp(ctx0, ggml_arange(ctx0, kpool - 1, kpool*n_pool, kpool), 0.0f, mctx_hyb->get_n_cells() - 1);
-        inp->pool_cells = ggml_cast(ctx0, last, GGML_TYPE_I32);
+        if (inp->in_place) {
+            inp->score_scale = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), 1.0f/sqrtf((float) hparams.indexer_head_size));
+            ggml_build_forward_expand(gf, inp->score_scale);
+        } else {
+            // the last member of each pool, the unused pools may be past the end of the cache: they may read any row, the mask drops them
+            ggml_tensor * last = ggml_clamp(ctx0, ggml_arange(ctx0, kpool - 1, kpool*n_pool, kpool), 0.0f, mctx_hyb->get_n_cells() - 1);
+            inp->pool_cells = ggml_cast(ctx0, last, GGML_TYPE_I32);
+        }
         inp->pool_idxs  = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, kpool*n_pool, 1.0f), GGML_TYPE_I32), kpool, n_pool);
     } else {
         inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
@@ -942,7 +958,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
-    ggml_build_forward_expand(gf, inp->pool_cells);
+    if (inp->pool_cells) {
+        ggml_build_forward_expand(gf, inp->pool_cells);
+    }
     ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
@@ -1047,7 +1065,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
+    const int64_t n_pool  = inp_kpool->pool_mask->ne[0];
     const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
@@ -1081,11 +1099,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+    // scatter the fresh pooled keys into their rep rows, then read all n_pool of them there or gather them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    ggml_tensor * pooled = inp_kpool->in_place ? kpool_cache.view_pooled(kpool, n_pool) :
+        ggml_reshape_3d(ctx0, kpool_cache.gather_pooled(inp_kpool->pool_cells), idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
     return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
@@ -1148,7 +1166,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    ggml_tensor * weights = nullptr;
+    if (inp_kpool->in_place) {
+        // ggml-alloc would put the masks of the cell lists behind the scores, in the middle of the memory that the attention needs when the
+        // scores are free: the buffer grows by up to the size of the scores. the weights are freed when the scores are allocated, so
+        // let them hold a place for the masks in front of the scores
+        // not for a list per token: few tokens need little, and the reserved prompt graph may have no such place for them
+        const int64_t n_group = inp_kpool->n_group;
+        const int64_t n_masks = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group)*GGML_PAD(n_tokens, n_group)/2; // F16 in F32
+        const bool    hold    = n_group > 1 && n_pool*n_tokens >= 2*n_masks;
+        // repeated from one value: the source of a fill has the size of the result, and all sources are allocated at the start of the graph
+        weights = ggml_repeat_4d(ctx0, inp_kpool->score_scale, hold ? std::max(n_masks, n_idx_h*n_tokens) : n_idx_h*n_tokens, 1, 1, 1);
+        weights = ggml_view_2d(ctx0, weights, n_idx_h, n_tokens, ggml_row_size(GGML_TYPE_F32, n_idx_h), 0);
+    } else {
+        weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    }
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 

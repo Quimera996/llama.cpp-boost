@@ -163,6 +163,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // the first n_pool pooled keys of a regular layout [n_embd, 1, n_pool], in the type of the cache and without a copy
+        ggml_tensor * view_pooled(int64_t kpool, int64_t n_pool) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -217,7 +219,8 @@ public:
     uint32_t get_n_stream() const;
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
-    uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    // Padded pool count, where the last pool is always unused. With in_place it ends with the cache, so that view_pooled can take it.
+    uint32_t get_n_kpool    (bool in_place = false) const;
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     uint32_t get_n_cells    () const; // Size of the indexer cache per stream.
     bool     get_kpool_regular() const; // set_input_kpool can go without pool_cells and pool_idxs, see kpool_is_regular

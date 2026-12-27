@@ -2275,22 +2275,36 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
 }
 
 // QWEN4EXP: the graph computes the pool tables of the sparse attention for one sequence without gaps, a context for several
-// sequences and all other layouts upload them (llama_memory_hybrid_idx::kpool_is_regular). Both must give the same bits on
+// sequences and all other layouts upload them (llama_memory_hybrid_idx::kpool_is_regular). With computed tables the indexer reads
+// the pooled keys in the cache instead of a copy (llm_graph_input_kpool::pools_in_place). All ways must give the same bits on
 // every device: a prompt, single tokens, a saved and restored state, a second sequence in the same cache, and a cache filled
 // to its last cell.
 static int test_qwen4_pool_tables(const size_t seed, const float stdev, const char * target_backend) {
-    static const char * env_disable = "LLAMA_QSA_POOL_TABLES_DISABLE";
-
-    const auto set_disabled = [](bool disabled) {
+    const auto set_env = [](const char * name, const char * value) {
 #ifdef _WIN32
-        _putenv_s(env_disable, disabled ? "1" : "");
+        _putenv_s(name, value ? value : "");
 #else
-        if (disabled) {
-            setenv(env_disable, "1", 1);
+        if (value) {
+            setenv(name, value, 1);
         } else {
-            unsetenv(env_disable);
+            unsetenv(name);
         }
 #endif
+    };
+
+    // the first one is the reference. the kernel variants of CUDA are only of interest there
+    struct mode {
+        const char * name;
+        const char * env;
+        const char * value;
+        bool computed; // the pool tables
+        bool in_place; // some indexers read the pooled keys in the cache
+        bool copied;   // some indexers read a copy
+    };
+    static const mode modes[] = {
+        { "copied with uploaded tables",         "LLAMA_QSA_POOL_TABLES_DISABLE",      "1",     false, false, true  },
+        { "copied",                              "LLAMA_QSA_POOL_VIEW_DISABLE",        "1",     true,  false, true  },
+        { "in place",                            nullptr,                              nullptr, true,  true,  false },
     };
 
     const uint32_t n_ctx = 512;
@@ -2299,19 +2313,29 @@ static int test_qwen4_pool_tables(const size_t seed, const float stdev, const ch
     // the ARANGE nodes show which way the tables came. The graph only computes them for a device whose flash attention takes lists of
     // rows, which this op makes: with masks, the tables of all devices are uploaded
     struct node_count {
-        int arange = 0;
-        int lists  = 0;
+        int arange   = 0;
+        int lists    = 0;
+        int in_place = 0; // the indexers that read the type of the cache
+        int copied   = 0; // the indexers that read F32
     };
     const auto count_nodes = [](ggml_tensor * t, bool ask, void * user_data) {
         node_count & n = *(node_count *) user_data;
         n.arange += ask && t->op == GGML_OP_ARANGE;
         n.lists  += ask && t->type == GGML_TYPE_I32 && strcmp(ggml_op_desc(t), "ggml_internal_top_k_rows") == 0;
+        if (ask && t->op == GGML_OP_LIGHTNING_INDEXER) {
+            (t->src[1]->type == GGML_TYPE_F32 ? n.copied : n.in_place)++;
+        }
         return false;
     };
 
-    const auto run = [&](ggml_backend_dev_t dev, uint32_t n_seq, bool disabled, node_count & n_nodes) {
-        set_disabled(disabled);
+    const auto run = [&](ggml_backend_dev_t dev, uint32_t n_seq, ggml_type type_kv, const mode & md, node_count & n_nodes) {
+        if (md.env) {
+            set_env(md.env, md.value);
+        }
         gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        // the shape of Qwen4 35B-A3B, which the CUDA kernels take
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_HEAD_COUNT).c_str(), 4);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_KEY_LENGTH).c_str(), 128);
         // fewer than the blocks of the cache, so that the selection is a real one
         gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
         llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev });
@@ -2324,6 +2348,8 @@ static int test_qwen4_pool_tables(const size_t seed, const float stdev, const ch
         params.n_threads         = 4;
         params.n_threads_batch   = 4;
         params.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.type_k            = type_kv;
+        params.type_v            = type_kv;
         params.cb_eval           = count_nodes;
         params.cb_eval_user_data = &n_nodes;
         llama_context_ptr lctx(llama_init_from_model(model.get(), params));
@@ -2362,6 +2388,9 @@ static int test_qwen4_pool_tables(const size_t seed, const float stdev, const ch
         for (uint32_t p = 500; p < n_ctx; ++p) {
             decode(0, p, 1);
         }
+        if (md.env) {
+            set_env(md.env, nullptr);
+        }
         return res;
     };
 
@@ -2371,18 +2400,91 @@ static int test_qwen4_pool_tables(const size_t seed, const float stdev, const ch
         if (target_backend != nullptr && strcmp(target_backend, ggml_backend_dev_name(dev)) != 0) {
             continue;
         }
-        for (uint32_t n_seq : { 1, 2 }) {
-            node_count n[2];
-            const std::vector<float> computed = run(dev, n_seq, false, n[0]);
-            const std::vector<float> uploaded = run(dev, n_seq, true,  n[1]);
-            const bool ok = computed.size() == uploaded.size() && memcmp(computed.data(), uploaded.data(), computed.size()*sizeof(float)) == 0 &&
-                (n[0].arange > 0) == (n_seq == 1 && n[0].lists > 0) && n[1].arange == 0;
-            LOG("qwen4exp pool tables, %s, %u sequence(s): %s (%d and %d ARANGE nodes%s)\n",
-                ggml_backend_dev_name(dev), n_seq, ok ? "same bits" : "FAIL", n[0].arange, n[1].arange, n[0].lists > 0 ? "" : ", no row lists");
-            n_failed += !ok;
+        for (ggml_type type_kv : { GGML_TYPE_F16, GGML_TYPE_Q4_0 }) {
+            for (uint32_t n_seq : { 1, 2 }) {
+                std::vector<float> ref;
+                for (const mode & md : modes) {
+                    if (md.env && strncmp(md.env, "GGML_CUDA_", 10) == 0 && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+                        continue;
+                    }
+                    node_count n;
+                    const std::vector<float> res = run(dev, n_seq, type_kv, md, n);
+                    if (ref.empty()) {
+                        ref = res;
+                    }
+                    const bool can_compute = n_seq == 1 && n.lists > 0;
+                    const bool ok = res.size() == ref.size() && memcmp(res.data(), ref.data(), ref.size()*sizeof(float)) == 0 &&
+                        (n.arange   > 0) == (can_compute && md.computed) &&
+                        (n.in_place > 0) == (can_compute && md.in_place) &&
+                        (n.copied   > 0) == (!can_compute || md.copied);
+                    LOG("qwen4exp pooled keys %s, %s, %s, %u sequence(s): %s (%d ARANGE nodes, indexers: %d in place, %d on a copy%s)\n",
+                        md.name, ggml_backend_dev_name(dev), ggml_type_name(type_kv), n_seq, ok ? "same bits" : "FAIL",
+                        n.arange, n.in_place, n.copied, n.lists > 0 ? "" : ", no row lists");
+                    n_failed += !ok;
+                }
+            }
         }
     }
-    set_disabled(false);
+    return n_failed == 0 ? 0 : 1;
+}
+
+// QWEN4EXP: the graph reserve covers every batch of a growing chat, also a short draft with a list of cells per token in a context
+// whose reserved prompt graph holds no place for the masks of the lists (9k to 73k cells, see build_qsa_mask)
+static int test_qwen4_draft_realloc(const size_t seed, const float stdev, const char * target_backend) {
+    const uint32_t n_ctx    = 12288;
+    const uint32_t n_ubatch = 512;
+    const std::vector<llama_token> tokens = get_tokens(n_ctx, 128, seed);
+
+    int n_failed = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (target_backend != nullptr && strcmp(target_backend, ggml_backend_dev_name(dev)) != 0) {
+            continue;
+        }
+
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        // the shape of Qwen4 35B-A3B: lists of 2304 cells per token
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_HEAD_COUNT).c_str(), 4);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_KEY_LENGTH).c_str(), 128);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 2048);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev });
+
+        llama_context_params params = llama_context_default_params();
+        params.n_ctx           = n_ctx;
+        params.n_batch         = n_ubatch;
+        params.n_ubatch        = n_ubatch;
+        params.n_threads       = 4;
+        params.n_threads_batch = 4;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.type_k          = GGML_TYPE_Q4_0;
+        params.type_v          = GGML_TYPE_Q4_0;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+
+        const auto n_reallocs = [&]() {
+            const auto data = llama_perf_context(lctx.get());
+            return data.n_reallocs_same + data.n_reallocs_diff;
+        };
+        uint32_t n_past = 0;
+        const auto decode = [&](uint32_t n) {
+            decode_range(lctx.get(), tokens.data() + n_past, n, n_past, 0, false);
+            n_past += n;
+        };
+        // 2304 blocks and more: twice the masks of a list per token fit into the scores of these tokens
+        while (n_past < 9728) {
+            decode(n_ubatch);
+        }
+        const int n_prompt = n_reallocs();
+        for (uint32_t n : { 1, 8, 1, 5, 64, 8, 512, 8, 1 }) {
+            decode(n);
+        }
+        const bool ok = n_prompt == 0 && n_reallocs() == 0;
+        LOG("qwen4exp drafts in a long chat, %s: %s (%d reallocations in the prompt, %d after it)\n", ggml_backend_dev_name(dev), ok ? "OK" : "FAIL",
+            n_prompt, n_reallocs() - n_prompt);
+        n_failed += !ok;
+    }
     return n_failed == 0 ? 0 : 1;
 }
 
@@ -2526,7 +2628,8 @@ int main(int argc, char ** argv) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
-        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_QWEN4EXP) && test_qwen4_pool_tables(seed, stdev, target_backend) != 0) {
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_QWEN4EXP) &&
+                (test_qwen4_pool_tables(seed, stdev, target_backend) != 0 || test_qwen4_draft_realloc(seed, stdev, target_backend) != 0)) {
             return 1;
         }
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {

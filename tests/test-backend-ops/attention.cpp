@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <string>
@@ -952,6 +953,84 @@ struct test_lightning_indexer : public test_case {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
             } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_LIGHTNING_INDEXER over the pooled keys of qwen4exp: every kpool-th row of the cache holds one, behind a raw key
+// DIFF: the scores of the keys in the cache minus the scores of their F32 copy, 0 on CUDA. The others are for perf mode
+struct test_lightning_indexer_pooled : public test_case {
+    enum mode { DIFF, IN_PLACE, COPY };
+
+    static constexpr int64_t hsk   = 128;
+    static constexpr int64_t nh    = 4;
+    static constexpr int64_t kpool = 4;
+
+    const mode      md;
+    const ggml_type type_K;
+    const int64_t   n_pool;
+    const int64_t   nb; // batch size
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER_POOLED";
+    }
+
+    std::string vars() override {
+        const std::string mode = md == DIFF ? "diff" : md == IN_PLACE ? "in_place" : "copy";
+        return VARS_TO_STR4(mode, type_K, n_pool, nb);
+    }
+
+    bool run_whole_graph() override { return true; }
+    bool perf_repeat_op()  override { return false; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_UNUSED(b);
+        double res = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            res = std::isfinite(a[i]) ? std::max(res, std::fabs((double) a[i])) : INFINITY;
+        }
+        return res;
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 ? 0.0 : 1e-4;
+    }
+
+    test_lightning_indexer_pooled(mode md, ggml_type type_K, int64_t n_pool, int64_t nb) : md(md), type_K(type_K), n_pool(n_pool), nb(nb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb);
+        ggml_set_name(q, "q");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nb);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, nb);
+        ggml_set_name(m, "m");
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 2*hsk, kpool*n_pool);
+        ggml_set_name(cache, "cache");
+
+        const size_t row = cache->nb[1];
+        ggml_tensor * k = ggml_view_3d(ctx, cache, hsk, 1, n_pool, row, kpool*row, (kpool - 1)*row + ggml_row_size(type_K, hsk));
+
+        ggml_tensor * in_place = md == COPY     ? nullptr : ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * copy     = md == IN_PLACE ? nullptr : ggml_lightning_indexer(ctx, q,
+                ggml_reshape_3d(ctx, ggml_get_rows(ctx, ggml_view_2d(ctx, k, hsk, n_pool, k->nb[2], 0), ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool)), hsk, 1, n_pool), w, m);
+
+        ggml_tensor * out = md == DIFF ? ggml_sub(ctx, in_place, copy) : md == IN_PLACE ? in_place : copy;
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(n_pool);
+                std::iota(ids.begin(), ids.end(), 0);
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+            } else if (t->op == GGML_OP_NONE) {
                 init_tensor_uniform(t);
             }
         }
@@ -2162,6 +2241,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
     }
 
+    // one token and a batch below and above the tile of the CUDA kernel, 8 tokens
+    for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (int64_t n_pool : { 64, 1000, 8768 }) {
+            for (int64_t nb : { 1, 7, 33 }) {
+                test_cases.emplace_back(new test_lightning_indexer_pooled(test_lightning_indexer_pooled::DIFF, type_K, n_pool, nb));
+            }
+        }
+    }
+
     // Aligned strided views use the fast kernels; unaligned views use the fallback.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 1, 2, 1, GGML_TYPE_F32, 16));
     for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
@@ -2413,6 +2501,14 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
                 test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K));
             }
+        }
+    }
+
+    // the pooled keys of Qwen4 at 35k, 100k and 430k cells
+    for (int64_t n_pool : { 8768, 25024, 107520 }) {
+        for (int64_t nb : { 1, 2048 }) {
+            test_cases.emplace_back(new test_lightning_indexer_pooled(test_lightning_indexer_pooled::COPY,     GGML_TYPE_Q4_0, n_pool, nb));
+            test_cases.emplace_back(new test_lightning_indexer_pooled(test_lightning_indexer_pooled::IN_PLACE, GGML_TYPE_Q4_0, n_pool, nb));
         }
     }
 
