@@ -1133,6 +1133,143 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// MUL_MAT_ID at one token and small K: every warp computes its own MMVQ_MOE_SMALL_K_ROWS rows.
+// In the small_k layout of mul_mat_vec_q the 128 threads of a block split a row in chunks of 32 weights, so with K = 2304
+// 72 threads have work and the fourth warp never has any. Here lane l takes the chunks l, 32 + l, ... that thread l of
+// warps 0, 1, ... has there and adds them in the order in which warp 0 adds the warps' partial sums, before the same warp
+// reduction: every row is the same bit for bit, without idle warps, shared memory and the barrier.
+// Layout from mul_mat_vec_q_ink1w of TernaryNet's llama.cpp fork (MIT), there for its ternary types only.
+// ggml-org/llama.cpp #34747 (MIT) is the same idea with one row per warp; it leaves K = 2304 without fusion as it was.
+// Grid: (nrows_x / (MMVQ_MOE_SMALL_K_NWARPS*MMVQ_MOE_SMALL_K_ROWS), nchannels_dst), whole blocks only.
+#define MMVQ_MOE_SMALL_K_NWARPS 4
+#define MMVQ_MOE_SMALL_K_ROWS   4 // per warp, 1 and 8 were slower for IQ2_XXS on an RTX 4070
+
+template <ggml_type type, int n_iter>
+__launch_bounds__(MMVQ_MOE_SMALL_K_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_moe_small_k(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    constexpr int rows_per_warp = MMVQ_MOE_SMALL_K_ROWS;
+
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int      lane             = threadIdx.x;
+    const int      row0             = rows_per_warp*(MMVQ_MOE_SMALL_K_NWARPS*blockIdx.x + threadIdx.y);
+    const int      blocks_per_row_x = ncols_x / qk;
+    const uint32_t channel_dst      = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    const uint32_t channel_x = ids[channel_dst];
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y;
+    const int64_t kbx_offset = int64_t(channel_x)*stride_channel_x + int64_t(row0)*stride_row_x;
+
+    float tmp[rows_per_warp] = {0.0f};
+
+#pragma unroll
+    for (int iter = 0; iter < n_iter; ++iter) {
+        const int chunk = iter*warp_size + lane;
+        const int kbx   = chunk / (qi/vdr);
+        if (kbx < blocks_per_row_x) {
+            const int kby = kbx * (qk/QK8_1);
+            const int kqs = vdr * (chunk % (qi/vdr));
+#pragma unroll
+            for (int i = 0; i < rows_per_warp; ++i) {
+                // not +=: the product must be rounded before the sum, as it is where the partial sums go through shared memory
+                tmp[i] = __fadd_rn(tmp[i], vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs));
+            }
+        }
+    }
+
+    dst += channel_dst*stride_channel_dst + row0;
+
+#pragma unroll
+    for (int i = 0; i < rows_per_warp; ++i) {
+        const float sum = warp_reduce_sum<warp_size>(tmp[i]);
+        if (lane == i) {
+            dst[i] = sum;
+        }
+    }
+}
+
+static thread_local uint64_t mmvq_moe_small_k_launches = 0;
+
+uint64_t ggml_cuda_moe_vec_small_k_launches() {
+    return mmvq_moe_small_k_launches;
+}
+
+// a lane of mul_mat_vec_q_moe_small_k takes 32 weights in an iteration
+static int mmvq_moe_small_k_n_iter(const int64_t ncols_x) {
+    return (ncols_x + 32*WARP_SIZE - 1) / (32*WARP_SIZE);
+}
+
+static bool mmvq_moe_small_k_fits(const ggml_type type, const int64_t ncols_x, const int64_t nrows_x, const int cc) {
+    static const bool disabled = getenv("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") != nullptr;
+    return !disabled && cc == GGML_CUDA_CC_ADA_LOVELACE && get_device_table_id(cc) == MMVQ_PARAMETERS_GENERIC &&
+        (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_0) &&
+        nrows_x % (MMVQ_MOE_SMALL_K_NWARPS*MMVQ_MOE_SMALL_K_ROWS) == 0 &&
+        mmvq_moe_small_k_n_iter(ncols_x) <= 3; // with 4 there is no idle warp to remove
+}
+
+template <ggml_type type, int n_iter>
+static void mul_mat_vec_q_moe_small_k_launch(
+        const void * vx, const void * vy, const int32_t * ids, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const int nchannels_dst, cudaStream_t stream) {
+    mmvq_moe_small_k_launches++;
+
+    const dim3 block_nums(nrows_x / (MMVQ_MOE_SMALL_K_NWARPS*MMVQ_MOE_SMALL_K_ROWS), nchannels_dst);
+    const dim3 block_dims(WARP_SIZE, MMVQ_MOE_SMALL_K_NWARPS);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_small_k<type, n_iter>, launch_params,
+        vx, vy, ids, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
+}
+
+// Launches mul_mat_vec_q_moe_small_k if it covers this MUL_MAT_ID (mmvq_moe_small_k_fits), which would take the small_k
+// layout of mul_mat_vec_q. Only for the types and the compute capability it was measured on.
+// GGML_CUDA_DISABLE_MOE_VEC_SMALL_K with any value, even 0, keeps the old layout (as GGML_CUDA_DISABLE_MOE_VEC_ROWS4 below).
+template <ggml_type type>
+static bool mul_mat_vec_q_moe_small_k_try(
+        const void * vx, const void * vy, const int32_t * ids, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const int nchannels_dst, const int cc, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_0) {
+        static_assert(ggml_cuda_type_traits<type>::qk * get_vdr_mmvq(type) / ggml_cuda_type_traits<type>::qi == 32, "see mmvq_moe_small_k_n_iter");
+        if (!mmvq_moe_small_k_fits(type, ncols_x, nrows_x, cc)) {
+            return false;
+        }
+
+#define MMVQ_MOE_SMALL_K_LAUNCH(N) mul_mat_vec_q_moe_small_k_launch<type, N>(vx, vy, ids, dst, ncols_x, nrows_x, \
+            nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, stream)
+        switch (mmvq_moe_small_k_n_iter(ncols_x)) {
+            case 1:  MMVQ_MOE_SMALL_K_LAUNCH(1); break;
+            case 2:  MMVQ_MOE_SMALL_K_LAUNCH(2); break;
+            case 3:  MMVQ_MOE_SMALL_K_LAUNCH(3); break;
+            default: GGML_ABORT("fatal error");
+        }
+#undef MMVQ_MOE_SMALL_K_LAUNCH
+        return true;
+    } else {
+        GGML_UNUSED_VARS(vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y,
+            stride_channel_dst, nchannels_dst, cc, stream);
+        return false;
+    }
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
@@ -1359,6 +1496,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream);
             };
+
+            // this layout has none of the fusions
+            if (has_ids && !fusion.gate && !fusion.x_bias && !fusion.x_scale &&
+                    mul_mat_vec_q_moe_small_k_try<type>(vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x,
+                        stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, cc, stream)) {
+                break;
+            }
 
             if (should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});

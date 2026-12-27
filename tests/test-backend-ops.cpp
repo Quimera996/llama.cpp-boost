@@ -7519,6 +7519,118 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// MUL_MAT_ID for one token minus the MUL_MAT of each used expert. The CUDA backend has more than one layout for the former
+// (mul_mat_vec_q_moe_small_k) and they must agree with the MUL_MAT kernel bit for bit, so there every difference must be 0.
+struct test_mul_mat_id_layout : public test_case {
+    const ggml_type type_a;
+    const int     n_mats;
+    const int     n_used;
+    const bool    b; // broadcast b matrix
+    const int64_t m;
+    const int64_t k;
+
+    // CUDA only: counts the launches of the one-warp layout
+    typedef uint64_t (*launches_t)(ggml_backend_dev_t dev, int * cc);
+    launches_t         launches_fn = nullptr;
+    ggml_backend_dev_t dev         = nullptr;
+    int                cc          = 0;
+    uint64_t           n_launches  = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_LAYOUT";
+    }
+
+    // the condition in mul_mat_vec_q_moe_small_k_try for compute capability 8.9, whole blocks of 16 rows and at most 3 loops
+    bool expect_one_warp() const {
+        return getenv("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") == nullptr && k <= 3*32*32 && m % 16 == 0 &&
+            (type_a == GGML_TYPE_IQ2_XXS || type_a == GGML_TYPE_Q2_0);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // the largest difference on the tested backend
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_UNUSED(b);
+        double res = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (!std::isfinite(a[i])) {
+                return INFINITY;
+            }
+            res = std::max(res, std::fabs((double) a[i]));
+        }
+        if (launches_fn) {
+            const bool one_warp = launches_fn(dev, &cc) != n_launches;
+            printf("[%s layout] ", one_warp ? "one-warp" : "table");
+            if (cc == 890 && one_warp != expect_one_warp()) {
+                printf("expected the %s layout ", one_warp ? "table" : "one-warp");
+                return INFINITY;
+            }
+        } else if (dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+            printf("no launch counter ");
+            return INFINITY;
+        }
+        return res;
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        // other backends may round differently in their kernels for the two ops
+        return strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 ? 0.0 : 1e-1;
+    }
+
+    test_mul_mat_id_layout(ggml_type type_a, int n_mats, int n_used, bool b, int64_t m, int64_t k)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), b(b), m(m), k(k) {
+        GGML_ASSERT(n_used <= n_mats);
+    }
+
+    // not in order, the last matrix first
+    int32_t expert(int i) const {
+        return n_mats - 1 - i;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, b ? 1 : n_used, 1);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * ref = nullptr;
+        for (int i = 0; i < n_used; i++) {
+            ggml_tensor * a_i = ggml_view_2d(ctx, as, k, m, as->nb[1], expert(i)*as->nb[2]);
+            ggml_tensor * x_i = ggml_view_2d(ctx, x, k, 1, x->nb[1], (b ? 0 : i)*x->nb[1]);
+            ggml_tensor * cur = ggml_mul_mat(ctx, a_i, x_i);
+            ref = ref ? ggml_concat(ctx, ref, cur, 1) : cur;
+        }
+
+        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat_id(ctx, as, x, ids), ref);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(n_used);
+                for (int i = 0; i < n_used; i++) {
+                    data[i] = expert(i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, n_used*sizeof(int32_t));
+                dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            } else if (!ggml_is_view_op(t->op)) {
+                init_tensor_uniform(t);
+            }
+        }
+        launches_fn = dev ? (launches_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+            "ggml_backend_cuda_moe_vec_small_k_launches") : nullptr;
+        if (launches_fn) {
+            n_launches = launches_fn(dev, &cc);
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -15555,6 +15667,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Experts of Inkling 2 Mini at one token: gate and up in one matrix (one input for all experts), then down (one input each)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 16, 8, true,  2304, 1, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,    GGML_TYPE_F32, 16, 8, false, 2304, 1, 1152));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL,  GGML_TYPE_F32, 16, 8, false, 2304, 1, 1152));
+    // The same against MUL_MAT: every loop count of the one-warp layout (K up to 1024, 2048, 3072) and a K without idle warps
+    // (3328). The layout needs whole blocks of 16 rows: 36 and 2300 rows fall back, 48 and 2304 do not.
+    for (int64_t k : {256, 1024, 1280, 2048, 2304, 3072, 3328}) {
+        for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0}) {
+            test_cases.emplace_back(new test_mul_mat_id_layout(type, 5, 3, true,  64, k));
+            test_cases.emplace_back(new test_mul_mat_id_layout(type, 5, 3, false, 64, k));
+        }
+    }
+    for (int64_t m : {36, 48, 2300, 2304}) {
+        test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_IQ2_XXS, 10, 8, true,  m, 2304));
+        test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_Q2_0,    10, 8, false, m, 1152));
+    }
+
     // One token and rows that do not fill the last block of 4. The result is a multiple of 128 bytes, so that the sentinel
     // follows it without padding and shows a write past the last expert.
     for (auto [type, k] : {std::make_pair(GGML_TYPE_IQ2_XXS, 2304), std::make_pair(GGML_TYPE_IQ4_NL, 1152)}) {
@@ -17807,6 +17936,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+
+    // experts of Inkling 2 Mini at one token: gate and up in one matrix, then down
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 128, 8, true,  2304, 1, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0,    GGML_TYPE_F32, 128, 8, false, 2304, 1, 1152));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL,  GGML_TYPE_F32, 128, 8, false, 2304, 1, 1152));
 
     // prompt-sized MoE: gate/up (broadcast src1) and down, many experts with few tokens each
     for (int bs : {512, 2048}) {

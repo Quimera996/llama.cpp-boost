@@ -91,3 +91,13 @@ In a chat without gaps, cell p of the cache holds position p. Then the banded de
 |---|---|
 | `LLAMA_KV_QPOS_DISABLE=1` | the mask and the distance table for every token |
 | `LLAMA_KV_QPOS_CHECK=1` | for tests: compares both ways for every batch and aborts on a difference, slow |
+
+## Expert matmuls for one token
+
+An expert has short rows, so many threads of the general kernel have nothing to do. On compute capability 8.9 one warp now computes four rows of an expert. The signs of IQ2 weights are decoded with fewer instructions. The results have the same bits.
+
+The layout covers IQ2_XXS and Q2_0 with rows of up to 3,072 values and a multiple of 16 rows.
+
+| Variable | Effect |
+|---|---|
+| `GGML_CUDA_DISABLE_MOE_VEC_SMALL_K` | with any value, even 0: the general kernel. The sign decode stays |

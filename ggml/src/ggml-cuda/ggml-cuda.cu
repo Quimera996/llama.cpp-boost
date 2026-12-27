@@ -5034,6 +5034,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// For tests: the launches of the calling thread and the compute capability of the device, which decides on the layout.
+static uint64_t ggml_backend_cuda_moe_vec_small_k_launches(ggml_backend_dev_t dev, int * cc) {
+    *cc = ggml_cuda_info().devices[((ggml_backend_cuda_device_context *) dev->context)->device].cc;
+    return ggml_cuda_moe_vec_small_k_launches();
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5061,6 +5067,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_diffusion_sample") == 0) {
         return (void *)ggml_cuda_diffusion_sample;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_vec_small_k_launches") == 0) {
+        return (void *)ggml_backend_cuda_moe_vec_small_k_launches;
     }
     return nullptr;
 }

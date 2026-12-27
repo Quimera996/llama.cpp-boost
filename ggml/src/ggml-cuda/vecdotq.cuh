@@ -1108,30 +1108,31 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 #define VDR_IQ2_XXS_Q8_1_MMQ  2
 
+// Negates byte i of g if bit i of bits4 is set, the same word as __vsub4(g ^ mask, mask) with mask from __vcmpne4 but in
+// fewer integer instructions, which run at half the FP32 rate on compute capability 8.6 and 8.9.
+// Needs bits4 < 16 and bytes of g in 1 .. 127 (the IQ2 grids): then neither the product nor the sum carries between bytes.
+static __device__ __forceinline__ uint32_t negate_bytes(const uint32_t g, const uint32_t bits4) {
+    const uint32_t ones = (bits4 * 0x00204081) & 0x01010101; // bit i to byte i
+    return (g ^ (ones * 0xFF)) + ones;
+}
+
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
 
-    const int q2 = get_int_b2(bq2->qs, iqs);
-    const uint8_t * aux8 = (const uint8_t *) &q2;
+    const uint32_t q2    = get_int_b2(bq2->qs, iqs);
     const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
 
     int sumi = 0;
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
-        const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
-        const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
+        const uint2    grid_pos = ((const uint2 *) iq2xxs_grid)[(q2 >> (4*k0)) & 0xFF];
+        const uint32_t v        = (aux32 >> (7*k0/2)) & 0xFF;
+        const uint32_t signs    = v ^ ((__popc(v) & 1) << 7); // as in unpack_ksigns
 
-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
-        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
-
-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
-        const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
-        sumi = ggml_cuda_dp4a(grid1, u1, sumi);
+        sumi = ggml_cuda_dp4a(negate_bytes(grid_pos.x, signs & 0xF), get_int_b4(bq8_1[iqs/2].qs, k0 + 0), sumi);
+        sumi = ggml_cuda_dp4a(negate_bytes(grid_pos.y, signs >> 4),  get_int_b4(bq8_1[iqs/2].qs, k0 + 1), sumi);
     }
 
     const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
