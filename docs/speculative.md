@@ -468,6 +468,7 @@ Each of these brings back the older behaviour when set to `1`. They are read onc
 | `LLAMA_KV_SEQ_RM_RANGE_DISABLE` | Removing tokens from a sequence, e.g. rejected drafts, scans all used K/V cells instead of only the ones in the range | yes |
 | `LLAMA_SPEC_PROMPT_SKIP_DISABLE` | The server copies the text of the whole chat for every draft, also if no drafter reads it (`draft-mtp`) | yes |
 | `LLAMA_SPEC_SMPL_SKIP_DISABLE` | The server copies the sampler for every verified draft, also if no checkpoint can be restored | yes |
+| `LLAMA_SPEC_REJECTION_EOG_DISABLE` | With `--spec-draft-sampling probabilistic`, draft tokens after an accepted end-of-generation token are accepted too and stay in the context | the answer yes, the context of the next request no |
 
 ## Statistics
 Each speculative decoding implementation prints statistics.

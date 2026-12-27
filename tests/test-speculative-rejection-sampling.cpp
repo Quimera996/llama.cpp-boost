@@ -163,6 +163,64 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     return 0;
 }
 
+// Nothing may be accepted after an EOG: it is not output, but it would stay in the context.
+static int test_speculative_rejection_eog(common_params params) {
+    const llama_token eog = 5;
+
+    // the dummy model has no EOG token
+    llama_model_kv_override kvo = {};
+    std::strcpy(kvo.key, "tokenizer.ggml.eos_token_id");
+    kvo.tag     = LLAMA_KV_OVERRIDE_TYPE_INT;
+    kvo.val_i64 = eog;
+    params.kv_overrides = { kvo, llama_model_kv_override{} };
+    params.sampling.backend_sampling = false;
+
+    auto llama_init = common_init_from_params(params);
+
+    auto * model = llama_init->model();
+    auto * ctx   = llama_init->context();
+    if (!model || !ctx || !llama_vocab_is_eog(llama_model_get_vocab(model), eog)) {
+        LOG_ERR("failed to initialize a model with an EOG token\n");
+        return 1;
+    }
+
+    const llama_tokens prompt = { 1, 2, 3, 1, 2 };
+
+    common_batch batch = common_batch_get_one(ctx, prompt);
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        LOG_ERR("failed to decode the test prompt\n");
+        return 1;
+    }
+
+    common_params_sampling sampling;
+    sampling.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sampling.temp     = 1.0f;
+
+    common_sampler_ptr smpl(common_sampler_init(model, sampling));
+
+    auto accept = [&](const llama_tokens & draft) {
+        std::vector<std::vector<llama_token_data>> draft_q;
+        for (const llama_token id : draft) {
+            draft_q.push_back({ { id, 0.0f, 1e-12f } }); // q < p: always accepted
+        }
+        return common_sampler_sample_and_accept_n_rejection(smpl.get(), ctx, std::vector<int>(draft.size() + 1, -1), draft, draft_q, false);
+    };
+
+    // EOG inside the draft: the result ends with it
+    if (accept({ 7, eog, 8, 9 }) != llama_tokens({ 7, eog })) {
+        LOG_ERR("draft tokens after an EOG were accepted\n");
+        return 1;
+    }
+
+    // no EOG, or EOG as the last draft token: the whole draft and one more token, as in common_sampler_sample_and_accept_n
+    if (accept({ 7, 8, 9 }).size() != 4 || accept({ 7, 8, eog }).size() != 4) {
+        LOG_ERR("a draft without an inner EOG was cut\n");
+        return 1;
+    }
+
+    return 0;
+}
+
 struct parsed_args {
     int n_trials;
     std::vector<char *> argv;
@@ -217,7 +275,7 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
 
-    const int result = test_speculative_rejection_sampling(params, parsed->n_trials);
+    const int result = test_speculative_rejection_sampling(params, parsed->n_trials) || test_speculative_rejection_eog(params);
     if (result == 0) {
         LOG("\nAll tests passed.\n");
     } else {
