@@ -5292,10 +5292,18 @@ struct test_depth_mix : public test_case {
     }
 };
 
-// the loop controller of Inkling 2 as control() builds it: one rms_norm of [cur; msg], the rank r down projection, the gain
-// and forget projections and (cur - tanh(forget)*cur) + tanh(gain)*msg
+// the loop controllers of Inkling 2 with the graphs that control() and control_qkv() build, the chains that
+// ggml_cuda_match_loop_ctrl fuses. tests/test-llama-archs.cpp checks that the model still builds these chains
+enum loop_ctrl_form {
+    LOOP_CTRL_FORM_QKV,      // one token, merged weights: the q, k and v controllers, one row and one matrix each
+    LOOP_CTRL_FORM_FFN,      // one token, merged forget and gain weights
+    LOOP_CTRL_FORM_SEPARATE, // T tokens, a matrix each for forget and gain, normalized inputs
+};
+
 struct test_loop_ctrl : public test_case {
+    const loop_ctrl_form form;
     const int64_t n, r, T;
+    const bool    norm; // the weighted norm after the controllers (SWA layers)
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5305,90 +5313,66 @@ struct test_loop_ctrl : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(n, r, T);
+        const std::string form_name = form == LOOP_CTRL_FORM_QKV ? "qkv" : form == LOOP_CTRL_FORM_FFN ? "ffn" : "separate";
+        return "form=" + form_name + "," + VARS_TO_STR4(n, r, T, norm);
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1) : n(n), r(r), T(T) {}
+    test_loop_ctrl(loop_ctrl_form form = LOOP_CTRL_FORM_QKV, int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool norm = false)
+        : form(form), n(n), r(r), T(T), norm(norm) {}
 
+    // products with more than 3 columns are TF32 matmuls on CUDA
     double max_nmse_err() override {
-        return 5e-3;
+        return 5e-7;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * cur = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * msg = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
-        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
-        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
-        ggml_set_name(cur, "cur");
-        ggml_set_name(msg, "msg");
+        GGML_ASSERT(T == 1 || form == LOOP_CTRL_FORM_SEPARATE);
+        const int64_t n_mat  = form == LOOP_CTRL_FORM_QKV ? 3 : 1;
+        const int64_t n_rows = T*n_mat;
 
-        ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), ggml_reshape_3d(ctx, msg, n, 1, T), 1);
-        gate = ggml_reshape_2d(ctx, ggml_rms_norm(ctx, gate, 1e-6f), 2*n, T);
-        gate = ggml_mul_mat(ctx, wd, gate);
+        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_rows);
+        ggml_tensor * msgs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, T); // the messages of the four controllers
+        ggml_tensor * wd   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n, r, n_mat);
+        ggml_set_name(cur,  "cur");
+        ggml_set_name(msgs, "msgs");
+        ggml_set_name(wd,   "wd");
 
-        ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, gate));
-        ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
+        ggml_tensor * msg;
+        ggml_tensor * forget;
+        ggml_tensor * gain;
+        if (form == LOOP_CTRL_FORM_SEPARATE) {
+            ggml_tensor * wf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_set_name(wf, "wf");
+            ggml_set_name(wg, "wg");
+
+            // the message of one controller: a row of each token
+            ggml_tensor * msgs_norm = ggml_rms_norm(ctx, msgs, 1e-6f);
+            msg = ggml_view_2d(ctx, msgs, n, T, msgs->nb[2], 1*msgs->nb[1]);
+            ggml_tensor * msg_norm = ggml_view_2d(ctx, msgs_norm, n, T, msgs_norm->nb[2], 1*msgs_norm->nb[1]);
+
+            ggml_tensor * gate = ggml_mul_mat(ctx, wd, ggml_concat(ctx, ggml_rms_norm(ctx, cur, 1e-6f), msg_norm, 0));
+            forget = ggml_mul_mat(ctx, wf, gate);
+            gain   = ggml_mul_mat(ctx, wg, gate);
+        } else {
+            ggml_tensor * wfg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, r, 2*n, n_mat);
+            ggml_set_name(wfg, "wfg");
+
+            msg = ggml_view_2d(ctx, msgs, n, n_rows, msgs->nb[1], (form == LOOP_CTRL_FORM_FFN ? 3 : 0)*msgs->nb[1]);
+
+            ggml_tensor * rows = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n, 1, n_rows), ggml_reshape_3d(ctx, msg, n, 1, n_rows), 1);
+            ggml_tensor * gate = ggml_mul_mat(ctx, wd, ggml_reshape_3d(ctx, ggml_rms_norm(ctx, rows, 1e-6f), 2*n, 1, n_rows));
+            ggml_tensor * fg   = ggml_mul_mat(ctx, wfg, gate);
+            if (n_mat > 1) {
+                fg = ggml_reshape_2d(ctx, fg, 2*n, n_rows);
+            }
+            forget = ggml_view_2d(ctx, fg, n, n_rows, fg->nb[1], 0);
+            gain   = ggml_view_2d(ctx, fg, n, n_rows, fg->nb[1], n*fg->nb[0]);
+        }
+        forget = ggml_tanh(ctx, forget);
+        gain   = ggml_tanh(ctx, gain);
 
         ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
-        ggml_set_name(out, "out");
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -0.5f, 0.5f);
-        }
-    }
-};
-
-// the merged loop controls of one token of Inkling 2 as control_qkv() and control_update() build them: the q, k and v controls as
-// one batch over the merged weights, with the forget and gain logits of a control in one row
-struct test_loop_ctrl_merged : public test_case {
-    const int64_t n, r;
-    const int64_t n_ctrl; // 3: q, k and v, 1: ffn
-    const bool    norm;   // the weighted norm after the controls (SWA layers)
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "LOOP_CTRL_MERGED";
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    std::string vars() override {
-        return VARS_TO_STR4(n, r, n_ctrl, norm);
-    }
-
-    test_loop_ctrl_merged(int64_t n = 2304, int64_t r = 64, int64_t n_ctrl = 3, bool norm = false)
-        : n(n), r(r), n_ctrl(n_ctrl), norm(norm) {}
-
-    double max_nmse_err() override {
-        return 1e-6;
-    }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_ctrl);
-        ggml_tensor * msg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 4);
-        ggml_tensor * wd  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n, r, n_ctrl);
-        ggml_tensor * wfg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, r, 2*n, n_ctrl);
-        ggml_set_name(cur, "cur");
-        ggml_set_name(msg, "msg");
-        ggml_set_name(wd,  "wd");
-        ggml_set_name(wfg, "wfg");
-
-        ggml_tensor * msg_norm = ggml_rms_norm(ctx, msg, 1e-6f);
-        ggml_tensor * m  = ggml_view_2d(ctx, msg,      n, n_ctrl, msg->nb[1],      0);
-        ggml_tensor * mn = ggml_view_2d(ctx, msg_norm, n, n_ctrl, msg_norm->nb[1], 0);
-
-        ggml_tensor * gate = ggml_concat(ctx, ggml_rms_norm(ctx, cur, 1e-6f), mn, 0);
-        gate = ggml_mul_mat(ctx, wd, ggml_reshape_3d(ctx, gate, 2*n, 1, n_ctrl));
-        ggml_tensor * fg = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, wfg, gate), 2*n, n_ctrl);
-
-        ggml_tensor * forget = ggml_tanh(ctx, ggml_view_2d(ctx, fg, n, n_ctrl, fg->nb[1], 0));
-        ggml_tensor * gain   = ggml_tanh(ctx, ggml_view_2d(ctx, fg, n, n_ctrl, fg->nb[1], n*fg->nb[0]));
-
-        ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, m));
         if (norm) {
             ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
             ggml_set_name(w, "w");
@@ -5400,7 +5384,10 @@ struct test_loop_ctrl_merged : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -0.5f, 0.5f);
+            // small weights: large ones saturate nearly every tanh, and the rounding of the few others makes up the whole error
+            const std::string name = ggml_get_name(t);
+            const float range = name == "wd" || name == "wf" || name == "wg" || name == "wfg" ? 0.05f : 0.5f;
+            init_tensor_uniform(t, -range, range);
         }
     }
 };
@@ -13572,15 +13559,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
         test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
     }
-    for (int64_t T : { 1, 4, 8 }) {
-        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
+    // rank 130 needs more than one iteration per warp, 9 tokens are more than the fused kernels take
+    for (int64_t n : { 100, 128, 2304 }) {
+        for (int64_t r : { 8, 64 }) {
+            test_cases.emplace_back(new test_loop_ctrl(LOOP_CTRL_FORM_QKV, n, r, 1, false));
+            test_cases.emplace_back(new test_loop_ctrl(LOOP_CTRL_FORM_QKV, n, r, 1, true));
+            test_cases.emplace_back(new test_loop_ctrl(LOOP_CTRL_FORM_FFN, n, r, 1, false));
+            for (int64_t T : { 1, 2, 4, 8, 9 }) {
+                test_cases.emplace_back(new test_loop_ctrl(LOOP_CTRL_FORM_SEPARATE, n, r, T, false));
+            }
+        }
     }
-    test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
-    for (int64_t n : { 128, 2304 }) {
-        test_cases.emplace_back(new test_loop_ctrl_merged(n, n == 128 ? 8 : 64, 3, false));
-        test_cases.emplace_back(new test_loop_ctrl_merged(n, n == 128 ? 8 : 64, 3, true));
-        test_cases.emplace_back(new test_loop_ctrl_merged(n, n == 128 ? 8 : 64, 1, false));
-    }
+    test_cases.emplace_back(new test_loop_ctrl(LOOP_CTRL_FORM_QKV, 2304, 130, 1, false));
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));

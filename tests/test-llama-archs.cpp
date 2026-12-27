@@ -1246,10 +1246,11 @@ static double check_single_token_decode(llama_model * model, llama_context * lct
 }
 
 struct decode_trace {
-    std::vector<std::string> merged; // the merged weights that the matmuls read, see llama_model_inkling2_loop::post_load_data
+    std::vector<std::string> ops;     // the ops without the views, a CONCAT with its dim
+    std::vector<std::string> merged;  // the merged weights that the matmuls read, see llama_model_inkling2_loop::post_load_data
 };
 
-// the merged weights that the decode of one batch reads
+// the ops of the decode of one batch in the order they run
 static decode_trace trace_decode(llama_model * model, const std::vector<llama_token> & tokens) {
     decode_trace trace;
 
@@ -1261,7 +1262,13 @@ static decode_trace trace_decode(llama_model * model, const std::vector<llama_to
     ctx_params.cb_eval_user_data = &trace;
     ctx_params.cb_eval           = [](ggml_tensor * t, bool ask, void * user_data) {
         decode_trace & trace = *(decode_trace *) user_data;
-        if (ask) {
+        if (ask && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
+            std::string op = ggml_op_desc(t);
+            if (t->op == GGML_OP_CONCAT) {
+                op += std::to_string(t->op_params[0]);
+            }
+            trace.ops.push_back(op);
+
             const std::string suffix = ".merged";
             const std::string weight = t->op == GGML_OP_MUL_MAT ? ggml_get_name(t->src[0]) : "";
             if (weight.size() > suffix.size() && weight.compare(weight.size() - suffix.size(), suffix.size(), suffix) == 0) {
@@ -1286,6 +1293,23 @@ static decode_trace trace_decode(llama_model * model, const std::vector<llama_to
     return trace;
 }
 
+// the CUDA backend fuses the loop controllers by the exact order of their ops (ggml_cuda_match_loop_ctrl), so a change of the
+// graph turns the fusion off without an error: count the chains. For a model on the CPU, which runs the ops in the order of the
+// graph (Metal reorders them)
+static int count_loop_ctrl_chains(llama_model * model, const std::vector<llama_token> & tokens, const bool merged) {
+    const std::vector<std::string> ops = trace_decode(model, tokens).ops;
+
+    const std::vector<std::string> chain = merged ?
+        std::vector<std::string>{ "CONCAT1", "RMS_NORM", "MUL_MAT", "MUL_MAT", "TANH", "MUL", "SUB", "TANH", "MUL", "ADD" } :
+        std::vector<std::string>{ "CONCAT0", "MUL_MAT", "MUL_MAT", "TANH", "MUL", "SUB", "MUL_MAT", "TANH", "MUL", "ADD" };
+
+    int n_chains = 0;
+    for (auto it = ops.begin(); (it = std::search(it, ops.end(), chain.begin(), chain.end())) != ops.end(); it += chain.size()) {
+        n_chains++;
+    }
+    return n_chains;
+}
+
 // the inkling2_loop loader merges the loop controls (4 per core layer) unless LLAMA_MERGED_CTRL_DISABLE is set
 // returns -1 if the build may keep them separate on these devices
 static int expected_merged_ctrl(const std::vector<ggml_backend_dev_t> & devs, const int n_ctrl) {
@@ -1298,9 +1322,43 @@ static int expected_merged_ctrl(const std::vector<ggml_backend_dev_t> & devs, co
     return !gpu && strstr(llama_print_system_info(), "KLEIDIAI") != nullptr ? -1 : n_ctrl;
 }
 
-// what the log callback of test_backends collects for the checks of the Inkling 2 graph, from the last load
+// the forms of the loop controller that the CUDA backend fuses, from its log (ggml_cuda_try_fuse_loop_ctrl), which has one line for
+// each form in every backend context
+enum loop_ctrl_fused_form {
+    LOOP_CTRL_FUSED_QKV      = 1, // one token, merged weights: the q, k and v controls
+    LOOP_CTRL_FUSED_FFN      = 2, // one token, merged weights: the ffn control
+    LOOP_CTRL_FUSED_SEPARATE = 4, // separate weights
+};
+
+static int parse_loop_ctrl_fused(const char * text) {
+    if (strstr(text, "loop controller fused") == nullptr) {
+        return 0;
+    }
+    if (strstr(text, "separate weights") != nullptr) {
+        return LOOP_CTRL_FUSED_SEPARATE;
+    }
+    return strstr(text, "one per controller") != nullptr ? LOOP_CTRL_FUSED_QKV : LOOP_CTRL_FUSED_FFN;
+}
+
+// the forms that must have been fused after a decode of one token and one of two, 0 if the fusion does not run on these devices
+static int expected_loop_ctrl_fused(const std::vector<ggml_backend_dev_t> & devs, const bool merged) {
+    for (const char * name : { "GGML_CUDA_DISABLE_LOOP_CTRL_FUSION", "GGML_CUDA_DISABLE_FUSION" }) {
+        const char * disable = getenv(name);
+        if (disable && atoi(disable) != 0) {
+            return 0;
+        }
+    }
+    if (devs.empty() || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "CUDA") != 0) {
+        return 0;
+    }
+    return merged ? LOOP_CTRL_FUSED_QKV | LOOP_CTRL_FUSED_FFN | LOOP_CTRL_FUSED_SEPARATE : LOOP_CTRL_FUSED_SEPARATE;
+}
+
+// what the log callback of test_backends collects for the checks of the Inkling 2 graph. The parts of the loader are from the last load,
+// the forms are those seen since they were reset: a context of the CUDA backend logs each form once
 struct inkling2_log {
     int  n_merged_ctrl   = -1;    // see llama_model_inkling2_loop::post_load_data
+    int  loop_ctrl_fused = 0;     // see loop_ctrl_fused_form
 };
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1542,6 +1600,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
         user_data_t * ud = (user_data_t *) user_data;
         sscanf(text, "post_load_data: merged %d loop controls", &ud->n_merged_ctrl);
+        ud->loop_ctrl_fused |= parse_loop_ctrl_fused(text);
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -1792,6 +1851,36 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             // 4 controls per core layer: two core layers, one in the earlier layout
                             const int n_expected = expected_merged_ctrl(dc.devs, looped ? 4 : 8);
                             check(model_and_ctx_dev.first.get(), lctx_dev, n_expected, "single");
+
+                            // each core layer has one looped visit: two chains if merged (q, k and v, and ffn), else four
+                            const int n_expected_cpu = expected_merged_ctrl({}, looped ? 4 : 8);
+                            if (n_expected_cpu >= 0 && test_ok) {
+                                const int n_layer_core = looped ? 1 : 2;
+                                // two tokens take the separate weights
+                                for (const size_t n_tokens : { 1, 2 }) {
+                                    const bool merged            = n_expected_cpu > 0 && n_tokens == 1;
+                                    const int  n_chains          = count_loop_ctrl_chains(model_and_ctx_cpu.first.get(), { tokens.begin(), tokens.begin() + n_tokens }, merged);
+                                    const int  n_chains_expected = n_layer_core*(merged ? 2 : 4);
+                                    if (n_chains != n_chains_expected && test_ok) {
+                                        test_ok = false;
+                                        status_nmse = "\033[1;31mFAIL\033[0m (chains, " + std::to_string(n_tokens) + " tokens)";
+                                        snprintf(nmse_str, sizeof(nmse_str), "(%d != %d)", n_chains, n_chains_expected);
+                                    }
+                                }
+                            }
+
+                            // the CUDA backend must fuse them, not only find them in the graph
+                            if (const int fused_expected = expected_loop_ctrl_fused(dc.devs, n_expected != 0)) {
+                                // each trace has a context of its own, which logs the forms it fuses
+                                ud.loop_ctrl_fused = 0;
+                                trace_decode(model_and_ctx_dev.first.get(), { tokens[0] });
+                                trace_decode(model_and_ctx_dev.first.get(), { tokens[0], tokens[1] });
+                                if ((ud.loop_ctrl_fused & fused_expected) != fused_expected && test_ok) {
+                                    test_ok = false;
+                                    status_nmse = "\033[1;31mFAIL\033[0m (fused forms)";
+                                    snprintf(nmse_str, sizeof(nmse_str), "(%d != %d)", ud.loop_ctrl_fused & fused_expected, fused_expected);
+                                }
+                            }
 
                             // one weight in another buffer: the q, k and v controls of that layer stay separate
                             if (dc.devs.size() == 1 && is_gpu(dc.devs[0]) && !dc.host_experts) {

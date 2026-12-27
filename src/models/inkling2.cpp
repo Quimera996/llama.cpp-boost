@@ -373,16 +373,18 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 // cur_norm and message_norm are cur and message RMS-normalized
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * cur_norm, ggml_tensor * message, ggml_tensor * message_norm,
         const loop_layer & loop, int ctrl) {
-    ggml_tensor * gate = ggml_concat(ctx0, cur_norm, message_norm, 0);
-    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
-
     // LoRA adapters are looked up by weight
     if (ctrl == LOOP_CTRL_FFN && loop.ctrl_fg_ffn && n_tokens == 1 && loras->empty()) {
-        ggml_tensor * fg = ggml_mul_mat(ctx0, loop.ctrl_fg_ffn, gate); // [2*n_embd, 1]
+        // the down weight is as loaded, not checked by can_merge_weights: it may have a scale, a rotation or a precision
+        ggml_tensor * gate = build_lora_mm(loop.ctrl_down[ctrl], control_input(cur, message));
+        ggml_tensor * fg   = ggml_mul_mat(ctx0, loop.ctrl_fg_ffn, gate); // [2*n_embd, 1]
         return control_update(cur, message,
                 ggml_view_2d(ctx0, fg, n_embd, 1, fg->nb[1], 0),
                 ggml_view_2d(ctx0, fg, n_embd, 1, fg->nb[1], n_embd*fg->nb[0]));
     }
+
+    ggml_tensor * gate = ggml_concat(ctx0, cur_norm, message_norm, 0);
+    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
     return control_update(cur, message, build_lora_mm(loop.ctrl_forget[ctrl], gate), build_lora_mm(loop.ctrl_gain[ctrl], gate));
 }
@@ -395,14 +397,18 @@ ggml_tensor * llama_model_inkling2::graph::control_update(ggml_tensor * cur, ggm
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
 
-// control() for q, k and v at once, with the merged weights: row j of the result is the input of control j
-ggml_tensor * llama_model_inkling2::graph::control_qkv(ggml_tensor * cur, ggml_tensor * message, ggml_tensor * message_norm,
-        const loop_layer & loop) {
-    ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), message_norm, 0);
+// cur and message [n_embd, n] RMS-normalized and joined, [2*n_embd, 1, n]: one norm over the rows of both
+ggml_tensor * llama_model_inkling2::graph::control_input(ggml_tensor * cur, ggml_tensor * message) {
+    const int64_t n = cur->ne[1];
+    ggml_tensor * rows = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n), ggml_reshape_3d(ctx0, message, n_embd, 1, n), 1);
+    return ggml_reshape_3d(ctx0, ggml_rms_norm(ctx0, rows, 1e-6f), 2*n_embd, 1, n);
+}
 
+// control() for q, k and v at once, with the merged weights: row j of the result is the input of control j
+ggml_tensor * llama_model_inkling2::graph::control_qkv(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop) {
     // matrix j of the merged weights times row j
-    gate = ggml_mul_mat(ctx0, loop.ctrl_down_qkv, ggml_reshape_3d(ctx0, gate, 2*n_embd, 1, 3)); // [rank, 1, 3]
-    ggml_tensor * fg = ggml_mul_mat(ctx0, loop.ctrl_fg_qkv, gate);                              // [2*n_embd, 1, 3]
+    ggml_tensor * gate = ggml_mul_mat(ctx0, loop.ctrl_down_qkv, control_input(cur, message)); // [rank, 1, 3]
+    ggml_tensor * fg   = ggml_mul_mat(ctx0, loop.ctrl_fg_qkv, gate);                          // [2*n_embd, 1, 3]
     fg = ggml_reshape_2d(ctx0, fg, 2*n_embd, 3);
 
     return control_update(cur, message,
@@ -608,10 +614,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
         // the q, k and v messages are adjacent rows
         static_assert(LOOP_CTRL_K == LOOP_CTRL_Q + 1 && LOOP_CTRL_V == LOOP_CTRL_Q + 2, "the q, k and v controls must be adjacent");
-        auto messages_qkv = [&](ggml_tensor * t) {
-            return ggml_view_2d(ctx0, t, n_embd, 3, t->nb[1], LOOP_CTRL_Q*t->nb[1]);
-        };
-        inputs_qkv = control_qkv(inputs_qkv, messages_qkv(messages_rows), messages_qkv(messages_norm), *loop);
+        inputs_qkv = control_qkv(inputs_qkv, ggml_view_2d(ctx0, messages_rows, n_embd, 3, messages_rows->nb[1], LOOP_CTRL_Q*messages_rows->nb[1]), *loop);
         if (is_swa) {
             // one norm weight for the three rows
             inputs_qkv = build_norm(inputs_qkv, layer.attn_norm, nullptr, LLM_NORM_RMS, il);

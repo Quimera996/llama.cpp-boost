@@ -2763,8 +2763,9 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * cur_norm, ggml_tensor * message, ggml_tensor * message_norm,
                 const loop_layer & loop, int ctrl);
-        // the q, k and v controls of one token as one batch: cur and message [n_embd, 3], message_norm RMS-normalized
-        ggml_tensor * control_qkv(ggml_tensor * cur, ggml_tensor * message, ggml_tensor * message_norm, const loop_layer & loop);
+        // the q, k and v controls of one token as one batch: cur and message [n_embd, 3]
+        ggml_tensor * control_qkv(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop);
+        ggml_tensor * control_input(ggml_tensor * cur, ggml_tensor * message);
         // (1 - tanh(forget))*cur + tanh(gain)*message, from the forget and gain logits
         ggml_tensor * control_update(ggml_tensor * cur, ggml_tensor * message, ggml_tensor * forget, ggml_tensor * gain);
 

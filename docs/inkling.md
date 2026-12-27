@@ -19,3 +19,11 @@ A looped layer has small control weights for q, k, v and the feed-forward part. 
 | Variable | Effect |
 |---|---|
 | `LLAMA_MERGED_CTRL_DISABLE=1` | separate matmuls |
+
+## Fused loop controller
+
+The CUDA backend runs the gate and the update of a loop controller in two kernels, for the forms that the graph has: one token with merged weights, and up to 8 tokens with separate ones.
+
+| Variable | Effect |
+|---|---|
+| `GGML_CUDA_DISABLE_LOOP_CTRL_FUSION=1` | a kernel for each op |

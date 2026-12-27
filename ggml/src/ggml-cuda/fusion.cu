@@ -5,6 +5,7 @@
 #include "conv-chain.cuh"
 #include "dsv4-hc.cuh"
 #include "elem-fuse.cuh"
+#include "fwht.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
@@ -1573,79 +1574,225 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     return n - 1;
 }
 
-// loop controller: CONCAT(cur, msg) -> RMS_NORM -> RESHAPE -> MUL_MAT(down) -> MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur),
-// MUL_MAT(gain) -> TANH -> MUL(msg) -> ADD
-static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static constexpr ggml_op ops[] = {
-        GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
-        GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+static bool ggml_cuda_loop_ctrl_fusion_disabled() {
+    static const bool disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_LOOP_CTRL_FUSION"); return env != nullptr && atoi(env) != 0; }();
+    return disabled;
+}
+
+// loop controller, as control() and control_qkv() of the Inkling 2 graph build it (views left out), in one of two forms:
+//   one token, raw inputs and merged weights, one row, or one row and one matrix of each weight per controller:
+//     CONCAT(cur, msg, dim 1) -> RMS_NORM -> MUL_MAT(down),
+//     MUL_MAT(both), VIEW(forget) -> TANH -> MUL(cur) -> SUB(cur), VIEW(gain) -> TANH -> MUL(msg) -> ADD
+//   normalized inputs and separate weights, one row per token:
+//     CONCAT(norm(cur), norm(msg), dim 0) -> MUL_MAT(down),
+//     MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur), MUL_MAT(gain) -> TANH -> MUL(msg) -> ADD
+// tests/test-llama-archs.cpp checks that the model graph still has these chains, keep both in sync
+// returns the number of nodes of the chain that starts at node i, 0 if there is none. Reads no data pointers: it also runs before
+// the allocation
+static int ggml_cuda_match_loop_ctrl(const ggml_cgraph * cgraph, int i, ggml_cuda_loop_ctrl_args & args) {
+    constexpr int MAX_NODES = 20;
+
+    int     idxs[MAX_NODES];
+    ggml_op ops [MAX_NODES];
+    int     count = 0;
+    int     j     = i;
+
+    // the next node that is not a view. Views of nodes of the chain belong to it, views of other tensors compute nothing
+    auto next = [&](ggml_op op) -> ggml_tensor * {
+        for (; j < cgraph->n_nodes && count < MAX_NODES; ++j) {
+            ggml_tensor * node = cgraph->nodes[j];
+            const bool is_view = node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE;
+            if (!is_view && node->op != op) {
+                return nullptr;
+            }
+            bool in_chain = !is_view;
+            for (int k = 0; k < count && !in_chain; ++k) {
+                in_chain = node->view_src == cgraph->nodes[idxs[k]];
+            }
+            if (in_chain) {
+                idxs[count]  = j;
+                ops[count++] = node->op;
+            }
+            if (!is_view) {
+                ++j;
+                return node;
+            }
+        }
+        return nullptr;
     };
-    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+    auto next_tanh = [&]() -> ggml_tensor * {
+        ggml_tensor * node = next(GGML_OP_UNARY);
+        return node && ggml_get_unary_op(node) == GGML_UNARY_OP_TANH ? node : nullptr;
+    };
+    auto is_mat = [](const ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t ne2) {
+        return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1;
+    };
+    // a plain product: no weight or input scale, no Hadamard transform
+    auto is_plain_mm = [](const ggml_tensor * mm) {
+        return !mm->src[2] && !mm->src[3] && !ggml_cuda_op_mul_mat_use_fwht(mm) && ggml_is_contiguous(mm->src[0]);
+    };
 
-    if (i + n > cgraph->n_nodes) {
+    const ggml_tensor * cc = next(GGML_OP_CONCAT);
+    if (!cc) {
         return 0;
     }
-    for (int k = 0; k < n; ++k) {
-        if (cgraph->nodes[i + k]->op != ops[k]) {
+    args = {};
+    args.x_cur = cc->src[0];
+    args.x_msg = cc->src[1];
+
+    const int     dim    = ggml_get_op_params_i32(cc, 0);
+    const int64_t n      = args.x_cur->ne[0];
+    const int64_t n_rows = dim == 1 ? args.x_cur->ne[2] : args.x_cur->ne[1];
+
+    const ggml_tensor * x = cc;
+    if (dim == 1) {
+        if (!is_mat(args.x_cur, n, 1, n_rows) || !is_mat(args.x_msg, n, 1, n_rows)) {
             return 0;
         }
-    }
-
-    ggml_tensor ** nd = cgraph->nodes + i;
-
-    const ggml_tensor * cc = nd[0];
-    if (ggml_get_op_params_i32(cc, 0) != 1 || cc->src[0]->op != GGML_OP_RESHAPE || cc->src[1]->op != GGML_OP_RESHAPE) {
-        return 0;
-    }
-
-    const ggml_tensor * cur  = cc->src[0]->src[0];
-    const ggml_tensor * msg  = cc->src[1]->src[0];
-    const ggml_tensor * down = nd[3];
-    const ggml_tensor * wd   = down->src[0];
-    const ggml_tensor * wf   = nd[4]->src[0];
-    const ggml_tensor * wg   = nd[8]->src[0];
-    ggml_tensor *       dst  = nd[11];
-
-    if (nd[1]->src[0] != cc || nd[2]->src[0] != nd[1] || down->src[1] != nd[2] || nd[4]->src[1] != down ||
-        ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_TANH || nd[5]->src[0] != nd[4] ||
-        nd[6]->src[0] != nd[5] || nd[6]->src[1] != cur || nd[7]->src[0] != cur || nd[7]->src[1] != nd[6] ||
-        nd[8]->src[1] != down || ggml_get_unary_op(nd[9]) != GGML_UNARY_OP_TANH || nd[9]->src[0] != nd[8] ||
-        nd[10]->src[0] != nd[9] || nd[10]->src[1] != msg || dst->src[0] != nd[7] || dst->src[1] != nd[10]) {
-        return 0;
-    }
-
-    const int64_t ne   = cur->ne[0];
-    const int64_t T    = cur->ne[1];
-    const int64_t rank = wd->ne[1];
-
-    if (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS || !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
-        cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) ||
-        !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
-        return 0;
-    }
-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cur, msg, wd, wf, wg, down, dst }) {
-        if (t->type != GGML_TYPE_F32) {
+        x = next(GGML_OP_RMS_NORM);
+        if (!x || x->src[0] != cc) {
             return 0;
         }
-    }
-    for (const ggml_tensor * w : { wd, wf, wg }) {
-        if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
+        args.norm     = true;
+        args.eps      = ggml_get_op_params_f32(x, 0);
+        args.x_cur_s1 = args.x_cur->nb[2]/sizeof(float);
+        args.x_msg_s1 = args.x_msg->nb[2]/sizeof(float);
+    } else if (dim == 0) {
+        if (!is_mat(args.x_cur, n, n_rows, 1) || !is_mat(args.x_msg, n, n_rows, 1)) {
             return 0;
         }
+        args.x_cur_s1 = args.x_cur->nb[1]/sizeof(float);
+        args.x_msg_s1 = args.x_msg->nb[1]/sizeof(float);
+    } else {
+        return 0;
     }
-    if (wd->ne[0] != 2*ne || wf->ne[0] != rank || wg->ne[0] != rank || wf->ne[1] != ne || wg->ne[1] != ne) {
+    if (n % 4 != 0 || n_rows > GGML_CUDA_LOOP_CTRL_MAX_ROWS) {
         return 0;
     }
 
-    // the down product is written by the first kernel and read by the second, so the output must not overlap it
-    const int outs[] = { i + 3, i + n - 1 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 2) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2) ||
-        ggml_cuda_tensors_overlap(dst, down)) {
+    ggml_tensor * down = next(GGML_OP_MUL_MAT);
+    if (!down || !is_plain_mm(down)) {
+        return 0;
+    }
+    const int i_down = idxs[count - 1];
+
+    const ggml_tensor * wd    = down->src[0];
+    const ggml_tensor * xd    = down->src[1];
+    const int64_t       rank  = wd->ne[1];
+    const int64_t       n_mat = wd->ne[2];
+
+    args.per_row = n_mat > 1;
+    if ((xd != x && (xd->op != GGML_OP_RESHAPE || xd->src[0] != x)) || rank % 2 != 0 || !is_mat(wd, 2*n, rank, n_mat) ||
+        (args.per_row ? n_mat != n_rows || !is_mat(xd, 2*n, 1, n_rows) : !is_mat(xd, 2*n, n_rows, 1)) || !ggml_is_contiguous(down)) {
         return 0;
     }
 
-    ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
-    return n - 1;
+    const ggml_tensor * mm_f = next(GGML_OP_MUL_MAT);
+    if (!mm_f || mm_f->src[1] != down || !is_plain_mm(mm_f)) {
+        return 0;
+    }
+    const bool merged = mm_f->src[0]->ne[1] == 2*n;
+    // the model builds no other combination, and no test covers one
+    if (merged != args.norm || (merged && !args.per_row && n_rows != 1)) {
+        return 0;
+    }
+
+    const ggml_tensor * tanh_f = next_tanh();
+    const ggml_tensor * mul_f  = tanh_f ? next(GGML_OP_MUL) : nullptr;
+    const ggml_tensor * sub    = mul_f  ? next(GGML_OP_SUB) : nullptr;
+    const ggml_tensor * mm_g   = !sub ? nullptr : merged ? mm_f : next(GGML_OP_MUL_MAT);
+    const ggml_tensor * tanh_g = mm_g   ? next_tanh()       : nullptr;
+    const ggml_tensor * mul_g  = tanh_g ? next(GGML_OP_MUL) : nullptr;
+    ggml_tensor *       dst    = mul_g  ? next(GGML_OP_ADD) : nullptr;
+    if (!dst || mm_g->src[1] != down || !is_plain_mm(mm_g)) {
+        return 0;
+    }
+
+    args.cur      = sub->src[0];
+    args.msg      = mul_g->src[1];
+    args.w_down   = wd;
+    args.w_forget = mm_f->src[0];
+    args.w_gain   = mm_g->src[0];
+    args.gate     = down;
+    args.dst      = dst;
+
+    if (mul_f->src[0] != tanh_f || mul_f->src[1] != args.cur || sub->src[1] != mul_f || mul_g->src[0] != tanh_g ||
+        dst->src[0] != sub || dst->src[1] != mul_g) {
+        return 0;
+    }
+    if (!is_mat(args.cur, n, n_rows, 1) || !is_mat(args.msg, n, n_rows, 1) || !is_mat(dst, n, n_rows, 1) || !ggml_is_contiguous(dst)) {
+        return 0;
+    }
+
+    // the logits: the products themselves, or the two halves of the rows of the merged product
+    if (merged) {
+        auto half = [&](const ggml_tensor * t, int64_t & row0) {
+            row0 = t->view_offs/sizeof(float);
+            return t->op == GGML_OP_VIEW && t->view_src == mm_f && t->view_offs % sizeof(float) == 0 && (row0 == 0 || row0 == n) &&
+                is_mat(t, n, n_rows, 1) && t->nb[1] == 2*n*sizeof(float);
+        };
+        if (!is_mat(args.w_forget, rank, 2*n, n_mat) || !ggml_is_contiguous(mm_f) ||
+            !half(tanh_f->src[0], args.forget_row0) || !half(tanh_g->src[0], args.gain_row0)) {
+            return 0;
+        }
+    } else if (args.per_row || !is_mat(args.w_forget, rank, n, 1) || !is_mat(args.w_gain, rank, n, 1) ||
+               tanh_f->src[0] != mm_f || tanh_g->src[0] != mm_g) {
+        return 0;
+    }
+
+    // the gate is written by the first kernel and read by the second. No other node may use an intermediate result
+    const int outs[] = { i_down, idxs[count - 1] };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, outs, 2)) {
+        return 0;
+    }
+
+    return idxs[count - 1] - i + 1;
+}
+
+static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_loop_ctrl_fusion_disabled()) {
+        return 0;
+    }
+
+    ggml_cuda_loop_ctrl_args args;
+    const int n_nodes = ggml_cuda_match_loop_ctrl(cgraph, i, args);
+    if (n_nodes == 0) {
+        return 0;
+    }
+
+    auto aligned = [](const ggml_tensor * t, int64_t stride, size_t alignment) {
+        return (uintptr_t) t->data % alignment == 0 && stride*sizeof(float) % alignment == 0;
+    };
+    // the kernels read float2, and float4 for the norms
+    const size_t x_alignment = args.norm ? 4*sizeof(float) : 2*sizeof(float);
+    // the first kernel writes the gate while it reads x_cur and x_msg, the second one writes dst while it reads the gate, cur and msg:
+    // only an output laid exactly over cur or msg is safe, as each element is read before it is written. Weights that were copied to the
+    // compute buffer (op offload) are free for reuse after their product in the graph, but the second kernel still reads them
+    const bool ok =
+        aligned(args.x_cur, args.x_cur_s1, x_alignment) && aligned(args.x_msg, args.x_msg_s1, x_alignment) &&
+        aligned(args.w_down, 0, 2*sizeof(float)) && aligned(args.w_forget, 0, 2*sizeof(float)) &&
+        aligned(args.w_gain, 0, 2*sizeof(float)) && aligned(args.gate, 0, 2*sizeof(float)) &&
+        !ggml_cuda_tensors_overlap(args.gate, args.x_cur) && !ggml_cuda_tensors_overlap(args.gate, args.x_msg) &&
+        !ggml_cuda_tensors_overlap(args.gate, args.cur)   && !ggml_cuda_tensors_overlap(args.gate, args.msg)   &&
+        !ggml_cuda_tensors_overlap(args.gate, args.dst)   &&
+        !ggml_cuda_tensors_overlap(args.dst, args.w_forget) && !ggml_cuda_tensors_overlap(args.dst, args.w_gain) &&
+        ggml_cuda_elem_overlap_ok(args.dst, args.cur) && ggml_cuda_elem_overlap_ok(args.dst, args.msg);
+
+    // one line per backend context for each form of the chain that is fused, or found but not fused
+    const uint64_t bit = uint64_t(1) << ((args.norm ? 1 : 0) + (args.per_row ? 2 : 0) + (args.w_forget == args.w_gain ? 4 : 0) + (ok ? 8 : 0));
+    if ((cuda_ctx->logged_once & bit) == 0) {
+        cuda_ctx->logged_once |= bit;
+        GGML_LOG_INFO("%s: %s at %s (%s inputs, %s weights, %d rows, %s)\n", __func__,
+                ok ? "loop controller fused" : "loop controller NOT fused, memory ranges or alignment", args.dst->name,
+                args.norm ? "raw" : "normalized", args.w_forget == args.w_gain ? "merged" : "separate", (int) args.cur->ne[1],
+                args.per_row ? "one per controller" : "one per token");
+    }
+    if (!ok) {
+        return 0;
+    }
+
+    ggml_cuda_op_loop_ctrl(*cuda_ctx, args);
+    return n_nodes - 1;
 }
 
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
@@ -2584,6 +2731,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             params->add_alloc_dep(params->user_data, up->src[2], cgraph->nodes[i + 5]);
             i += 5;
             break;
+        }
+    }
+    for (int i = 0; i < cgraph->n_nodes && !ggml_cuda_loop_ctrl_fusion_disabled(); ++i) {
+        // Keep the inputs of the fused loop controller out of the memory of its gate, and the gate and the weights that the second
+        // kernel reads (under op offload they are buffer copies) out of the memory of its output.
+        ggml_cuda_loop_ctrl_args args;
+        if (cgraph->nodes[i]->op == GGML_OP_CONCAT && ggml_cuda_match_loop_ctrl(cgraph, i, args) > 0) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(args.x_cur), args.gate);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(args.x_msg), args.gate);
+            params->add_alloc_dep(params->user_data, args.gate, args.dst);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(args.w_forget), args.dst);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(args.w_gain), args.dst);
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
