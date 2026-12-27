@@ -37,8 +37,10 @@ private:
         std::condition_variable cv;        // the worker sleeps on this until a yield starts
         std::exception_ptr      exception; // exception thrown while processing tasks, if any
         bool stop     = false;
-        bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
+        bool busy     = false; // set to wake the worker, cleared by the worker once it is done processing tasks
         bool yielding = false; // work() is still running on the start_loop() thread
+        bool always   = false; // wake it for each yield, not only when there is a task
+        int64_t n_wakes = 0;
     };
     worker_t worker;
 
@@ -101,6 +103,7 @@ public:
     void start_loop(int64_t idle_sleep_ms = -1);
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
+    // the worker is only woken if there is a task: two thread switches per generated token otherwise
     // returns once work() is done (may throw exceptions)
     // must be called from start_loop() thread (ideally inside callback_update_slots)
     // use case: return metrics while encode/decode is running
@@ -108,6 +111,12 @@ public:
     //
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
+
+    // how often yield_to_queue() needed the worker thread
+    int64_t worker_wakes() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return worker.n_wakes;
+    }
 
     // for metrics
     size_t queue_tasks_deferred_size() {
@@ -152,6 +161,7 @@ private:
 
     // for worker_t
     void worker_loop();
+    void worker_wake(); // while yielding, if there is a task
     void worker_stop();
 };
 

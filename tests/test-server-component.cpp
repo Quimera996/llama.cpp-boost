@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <string>
@@ -1088,6 +1089,146 @@ static void test_server_queue_deferred_order(testing & t) {
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
 }
 
+// tasks that arrive during a yield are processed during the yield, and only they wake the worker thread
+static void test_server_queue_yield(testing & t) {
+    auto set_disabled = [](const char * value) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_SERVER_LAZY_WORKER_DISABLE", value);
+#else
+        setenv("LLAMA_SERVER_LAZY_WORKER_DISABLE", value, 1);
+#endif
+    };
+
+    for (const bool lazy : { true, false }) {
+        set_disabled(lazy ? "0" : "1");
+
+        constexpr int n_plain = 100;
+
+        server_queue queue;
+
+        // tasks 100+ are declined while yielding, 200 throws
+        std::mutex mutex;
+        std::vector<std::pair<int, bool>> done; // id, processed while yielding
+        auto n_done = [&]() {
+            std::lock_guard<std::mutex> lock(mutex);
+            return done.size();
+        };
+        auto post = [&](int id) {
+            server_task task(SERVER_TASK_TYPE_METRICS);
+            task.id = id;
+            queue.post(std::move(task));
+        };
+        // false if the task is not done in time
+        auto wait_done = [&](size_t n) {
+            for (int i = 0; i < 5000 && n_done() < n; i++) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return n_done() >= n;
+        };
+
+        queue.on_new_task([&](server_task && task, bool is_yielding) {
+            if (is_yielding && task.id == 200) {
+                throw std::runtime_error("task 200");
+            }
+            if (is_yielding && task.id >= 100) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(mutex);
+            done.push_back({ task.id, is_yielding });
+            return true;
+        });
+
+        int step = 0;
+        queue.on_update_slots([&]() {
+            if (step++ > 0) {
+                queue.terminate();
+                return;
+            }
+
+            for (int i = 0; i < n_plain; i++) {
+                queue.yield_to_queue([]() {});
+            }
+            t.assert_equal("wakes without tasks", (int64_t) (lazy ? 0 : n_plain), queue.worker_wakes());
+
+            // two tasks from another thread, one after the other, both during the work
+            std::thread other([&]() { post(1); });
+            queue.yield_to_queue([&]() {
+                other.join();
+                t.assert_true("first task done during the work", wait_done(2));
+                post(2);
+                t.assert_true("second task done during the work", wait_done(3));
+            });
+            t.assert_equal("one wake for both", (int64_t) (lazy ? 1 : n_plain + 1), queue.worker_wakes());
+
+            // the worker sleeps again after that
+            for (int i = 0; i < n_plain; i++) {
+                queue.yield_to_queue([]() {});
+            }
+            t.assert_equal("no wake after the tasks", (int64_t) (lazy ? 1 : 2*n_plain + 1), queue.worker_wakes());
+
+            // a task that is there before the yield wakes it a second time
+            post(3);
+            queue.yield_to_queue([&]() { t.assert_true("earlier task done during the work", wait_done(4)); });
+            t.assert_equal("second wake", (int64_t) (lazy ? 2 : 2*n_plain + 2), queue.worker_wakes());
+
+            // an exception from a task reaches the caller, the tasks after it are kept
+            bool thrown = false;
+            try {
+                queue.yield_to_queue([&]() {
+                    post(200);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    post(4);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                });
+            } catch (const std::exception & e) {
+                thrown = std::string(e.what()) == "task 200";
+            }
+            t.assert_true("exception from the worker", thrown);
+            t.assert_equal("no task after the exception", (size_t) 4, n_done());
+
+            // the next yield takes it, declined tasks wait for the main loop in their order
+            queue.yield_to_queue([&]() {
+                post(100);
+                post(101);
+                post(5);
+                t.assert_true("tasks after the exception", wait_done(6));
+            });
+
+            // many tasks from other threads while short yields start and end
+            std::vector<std::thread> threads;
+            for (int i = 0; i < 4; i++) {
+                threads.emplace_back([&]() {
+                    for (int j = 0; j < 500; j++) {
+                        post(6);
+                    }
+                });
+            }
+            for (int i = 0; i < 2000; i++) {
+                queue.yield_to_queue([]() {});
+            }
+            for (auto & thread : threads) {
+                thread.join();
+            }
+        });
+
+        post(0);
+        queue.start_loop();
+
+        std::vector<std::pair<int, bool>> first(done.begin(), done.begin() + std::min<size_t>(done.size(), 6));
+        t.assert_true("tasks and where they ran", first == std::vector<std::pair<int, bool>>(
+                { { 0, false }, { 1, true }, { 2, true }, { 3, true }, { 4, true }, { 5, true } }));
+        std::vector<int> declined;
+        for (const auto & d : done) {
+            if (d.first >= 100) {
+                declined.push_back(d.first);
+            }
+        }
+        t.assert_true("declined tasks in order", declined == std::vector<int>({ 100, 101 }));
+        t.assert_equal("no task lost", (size_t) 6 + 2 + 4*500, done.size());
+    }
+    set_disabled("0");
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -1903,6 +2044,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_yield",              test_server_queue_yield);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
