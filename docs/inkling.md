@@ -109,3 +109,7 @@ With a q4_0 cache the CUDA backend normalizes, clips and rotates Q, K and V of o
 | Variable | Effect |
 |---|---|
 | `GGML_CUDA_DISABLE_KV_STORE_FUSION=1` | separate kernels |
+
+## A thinking budget for the whole reply
+
+`--reasoning-budget-per-reply` (request field `reasoning_budget_per_reply`) shares the budget of `--reasoning-budget` between all thinking blocks of a reply. It is off by default. See `tools/server/README.md`.

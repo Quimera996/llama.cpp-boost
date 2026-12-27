@@ -2162,7 +2162,8 @@ private:
         return true;
     }
 
-    bool process_token(completion_token_output & result, server_slot & slot) {
+    // n_pending: tokens after this one that the sampler has already accepted (speculative decoding)
+    bool process_token(completion_token_output & result, server_slot & slot, int32_t n_pending = 0) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -2220,6 +2221,13 @@ private:
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
                     slot.prompt.n_tokens(), slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
+        }
+
+        if (slot.has_next_token && common_sampler_reasoning_budget_is_looping(slot.smpl.get(), n_pending)) {
+            slot.stop           = STOP_TYPE_LIMIT;
+            slot.has_next_token = false;
+
+            SLT_WRN(slot, "%s", "stopped, the model keeps opening thinking blocks after the reasoning budget is used up\n");
         }
 
         // check the limits
@@ -5066,7 +5074,7 @@ private:
 
                 slot.stats.n_gen += 1;
 
-                if (!process_token(result, slot)) {
+                if (!process_token(result, slot, (int32_t) (ids.size() - 1 - i))) {
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();

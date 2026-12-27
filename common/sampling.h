@@ -100,6 +100,10 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
+// true if the model keeps opening thinking blocks after the per-reply budget is used up, generation should stop then
+// n_pending: accepted tokens that are not output yet, see common_reasoning_budget_is_looping()
+bool common_sampler_reasoning_budget_is_looping(const struct common_sampler * gsmpl, int32_t n_pending = 0);
+
 // helpers
 
 // access the internal list of current candidate tokens

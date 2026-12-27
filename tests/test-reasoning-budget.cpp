@@ -350,6 +350,156 @@ static void test_reasoning_budget_end_match() {
     fprintf(stderr, "  Test 'matched end sequence' passed\n");
 }
 
+// true if the sampler sets the logit of this token to -inf and leaves all other tokens unchanged
+static bool is_only_banned(struct llama_sampler * sampler, llama_token token, llama_token max_token, bool reversed = false) {
+    std::vector<llama_token_data> cur;
+    for (llama_token i = 0; i <= max_token; i++) {
+        cur.emplace_back(llama_token_data{reversed ? max_token - i : i, 1.0f, 0.0f});
+    }
+
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(sampler, &cur_p);
+
+    for (const auto & data : cur) {
+        if (data.logit != (data.id == token ? -INFINITY : 1.0f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_reasoning_budget_per_reply() {
+    const std::vector<llama_tokens> start  = {{100}};
+    const std::vector<llama_tokens> end    = {{101}};
+    const llama_tokens              forced = {102, 101};
+
+    auto init = [&](const std::vector<llama_tokens> & start_seqs, int32_t budget, bool per_reply) {
+        return common_reasoning_budget_init(nullptr, start_seqs, end, forced, budget, REASONING_BUDGET_IDLE, per_reply);
+    };
+    auto accept = [](struct llama_sampler * sampler, const llama_tokens & tokens) {
+        for (const llama_token token : tokens) {
+            llama_sampler_accept(sampler, token);
+        }
+    };
+
+    // a second block gets what the first one left: 5 - 2 tokens - 1 end = 2
+    {
+        auto * sampler = init(start, 5, true);
+
+        accept(sampler, {100, 50, 51, 101});
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+        GGML_ASSERT(is_only_banned(sampler, LLAMA_TOKEN_NULL, 102) && "a start is allowed while budget is left");
+
+        accept(sampler, {60, 100, 52});
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+
+        auto * clone = llama_sampler_clone(sampler);
+        accept(clone, {53});
+        GGML_ASSERT(get_forced_token(clone, 102) == 102 && "the clone keeps the used budget");
+        llama_sampler_free(clone);
+
+        accept(sampler, {53});
+        GGML_ASSERT(get_forced_token(sampler, 102) == 102);
+        accept(sampler, {102, 101});
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        // used up: only the start token is banned, also after more text and in any candidate order
+        GGML_ASSERT(is_only_banned(sampler, 100, 102));
+        accept(sampler, {60, 61});
+        GGML_ASSERT(is_only_banned(sampler, 100, 102));
+        GGML_ASSERT(is_only_banned(sampler, 100, 102, true));
+
+        // a start that gets through is closed at once
+        accept(sampler, {100});
+        GGML_ASSERT(get_forced_token(sampler, 102) == 102);
+        accept(sampler, {102, 101});
+        GGML_ASSERT(is_only_banned(sampler, 100, 102));
+
+        llama_sampler_reset(sampler);
+        accept(sampler, {100, 50, 51, 52, 53});
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING && "reset refills the budget");
+
+        llama_sampler_free(sampler);
+    }
+
+    // budget=0: the first block is closed at once, there is no second one
+    {
+        auto * sampler = init(start, 0, true);
+
+        accept(sampler, {100});
+        GGML_ASSERT(get_forced_token(sampler, 102) == 102);
+        accept(sampler, {102, 101});
+        GGML_ASSERT(is_only_banned(sampler, 100, 102));
+
+        llama_sampler_free(sampler);
+    }
+
+    // empty blocks use the budget too
+    {
+        auto * sampler = init(start, 2, true);
+
+        accept(sampler, {100, 101});
+        GGML_ASSERT(is_only_banned(sampler, LLAMA_TOKEN_NULL, 102));
+        accept(sampler, {100, 101});
+        GGML_ASSERT(is_only_banned(sampler, 100, 102));
+
+        llama_sampler_free(sampler);
+    }
+
+    // start of several tokens: not banned, closed at once, and the loop is reported after the last end
+    {
+        auto * sampler = init({{90, 91}}, 0, true);
+
+        accept(sampler, {90, 91, 102, 101});
+        for (int i = 0; i < COMMON_REASONING_BUDGET_MAX_OPENED_EMPTY; i++) {
+            GGML_ASSERT(!common_reasoning_budget_is_looping(sampler));
+            GGML_ASSERT(is_only_banned(sampler, LLAMA_TOKEN_NULL, 102));
+            accept(sampler, {90});
+            GGML_ASSERT(is_only_banned(sampler, LLAMA_TOKEN_NULL, 102));
+            accept(sampler, {91});
+            GGML_ASSERT(get_forced_token(sampler, 102) == 102);
+            accept(sampler, {102});
+            GGML_ASSERT(!common_reasoning_budget_is_looping(sampler));
+            accept(sampler, {101});
+        }
+        GGML_ASSERT(common_reasoning_budget_is_looping(sampler));
+
+        // the tokens of a draft are accepted together: the loop starts at the last end, also if a new block follows it
+        GGML_ASSERT(!common_reasoning_budget_is_looping(sampler, 1));
+        accept(sampler, {90, 91});
+        GGML_ASSERT( common_reasoning_budget_is_looping(sampler, 0));
+        GGML_ASSERT( common_reasoning_budget_is_looping(sampler, 2));
+        GGML_ASSERT(!common_reasoning_budget_is_looping(sampler, 3));
+
+        llama_sampler_reset(sampler);
+        GGML_ASSERT(!common_reasoning_budget_is_looping(sampler));
+
+        llama_sampler_free(sampler);
+    }
+
+    // default: a new block is allowed and gets the full budget
+    {
+        auto * sampler = init(start, 2, false);
+
+        accept(sampler, {100, 50, 51, 102, 101});
+        GGML_ASSERT(is_only_banned(sampler, LLAMA_TOKEN_NULL, 102));
+        accept(sampler, {100, 50});
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+
+        llama_sampler_free(sampler);
+
+        sampler = init(start, 0, false);
+        for (int i = 0; i < 2*COMMON_REASONING_BUDGET_MAX_OPENED_EMPTY; i++) {
+            accept(sampler, {100, 102, 101});
+        }
+        GGML_ASSERT(!common_reasoning_budget_is_looping(sampler));
+
+        llama_sampler_free(sampler);
+    }
+
+    fprintf(stderr, "  Test 'budget per reply' passed\n");
+}
+
 // UTF-8 boundary detection unit test
 // Tests common_utf8_is_complete() from reasoning-budget.h
 static void test_utf8_boundary_detection() {
@@ -511,8 +661,9 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_per_reply();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();

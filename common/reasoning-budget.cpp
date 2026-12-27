@@ -60,8 +60,11 @@ struct common_reasoning_budget_ctx {
     token_matcher end_matcher;
     llama_tokens forced_tokens;
 
-    int32_t budget;           // maximum tokens in reasoning block
+    int32_t budget;           // maximum tokens in reasoning block, or in all blocks together if per_reply
     int32_t remaining;        // tokens remaining in budget
+    bool    per_reply;        // do not refill the budget on a new block
+    int32_t n_opened_empty;   // blocks opened after the budget was used up
+    int32_t n_after_loop;     // tokens accepted after the end of the block that reached the limit of empty blocks, -1 before it
 
     common_reasoning_budget_state state;
 
@@ -101,6 +104,9 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (match >= 0) {
                 ctx->state = REASONING_BUDGET_DONE;
                 ctx->end_match = match;
+                if (ctx->per_reply) {
+                    ctx->remaining--; // the end costs a token too, so empty blocks cannot repeat without limit
+                }
                 COM_TRC("%s", "deactivated (natural end)\n");
                 break;
             }
@@ -150,15 +156,18 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
         }
         case REASONING_BUDGET_DONE:
             // Re-arm on a new start tag: some models emit multiple <think> blocks
-            // per response, and each should get a fresh budget window.
+            // per response, and each should get a fresh budget window (unless per_reply).
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
-                ctx->remaining = ctx->budget;
+                if (!ctx->per_reply) {
+                    ctx->remaining = ctx->budget;
+                }
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
-                COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
+                COM_TRC("re-activated on new start tag, remaining=%d tokens\n", ctx->remaining);
 
                 if (ctx->remaining <= 0) {
+                    ctx->n_opened_empty += ctx->per_reply;
                     ctx->state = REASONING_BUDGET_FORCING;
                     ctx->force_pos = 0;
                     COM_TRC("%s", "budget=0, forcing immediately\n");
@@ -166,10 +175,40 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             }
             break;
     }
+
+    if (ctx->n_after_loop >= 0) {
+        ctx->n_after_loop++;
+    } else if (ctx->state == REASONING_BUDGET_DONE && ctx->n_opened_empty >= COMMON_REASONING_BUDGET_MAX_OPENED_EMPTY) {
+        // only after the end sequence, so the output has no open block
+        ctx->n_after_loop = 0;
+    }
+}
+
+static void common_reasoning_budget_ban(llama_token_data_array * cur_p, llama_token token) {
+    // the candidates are usually still in token order
+    if (token >= 0 && (size_t) token < cur_p->size && cur_p->data[token].id == token) {
+        cur_p->data[token].logit = -INFINITY;
+        return;
+    }
+    for (size_t i = 0; i < cur_p->size; i++) {
+        if (cur_p->data[i].id == token) {
+            cur_p->data[i].logit = -INFINITY;
+        }
+    }
 }
 
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    if (ctx->state == REASONING_BUDGET_DONE && ctx->per_reply && ctx->remaining <= 0) {
+        // a longer start sequence is not banned: inside it a grammar can leave no other token, or the model can spell it with other tokens and think without a limit
+        for (const auto & seq : ctx->start_matcher.seqs) {
+            if (seq.size() == 1) {
+                common_reasoning_budget_ban(cur_p, seq[0]);
+            }
+        }
+        return;
+    }
 
     if (ctx->state != REASONING_BUDGET_FORCING) {
         // passthrough — don't modify logits
@@ -194,6 +233,8 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
     ctx->state = REASONING_BUDGET_IDLE;
     ctx->remaining = ctx->budget;
+    ctx->n_opened_empty = 0;
+    ctx->n_after_loop = -1;
     ctx->start_matcher.reset();
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
@@ -203,7 +244,7 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
 static struct llama_sampler * common_reasoning_budget_init_state(
         const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
         const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
-        int32_t budget, common_reasoning_budget_state initial_state);
+        int32_t budget, common_reasoning_budget_state initial_state, bool per_reply);
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
 
@@ -241,7 +282,8 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
+        common_reasoning_budget_state     initial_state,
+        bool                              per_reply) {
     // promote COUNTING with budget <= 0 to FORCING
     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
         initial_state = REASONING_BUDGET_FORCING;
@@ -256,6 +298,9 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .forced_tokens = */ forced_tokens,
             /* .budget        = */ budget,
             /* .remaining     = */ budget,
+            /* .per_reply     = */ per_reply,
+            /* .n_opened_empty = */ 0,
+            /* .n_after_loop  = */ -1,
             /* .state         = */ initial_state,
             /* .force_pos     = */ 0,
             /* .end_match     = */ -1,
@@ -269,8 +314,9 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
-    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
+        common_reasoning_budget_state     initial_state,
+        bool                              per_reply) {
+    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state, per_reply);
 }
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {
@@ -291,6 +337,16 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
     }
 
     return &ctx->end_matcher.seqs[ctx->end_match];
+}
+
+bool common_reasoning_budget_is_looping(const struct llama_sampler * smpl, int32_t n_pending) {
+    if (!smpl) {
+        return false;
+    }
+
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+
+    return ctx->n_after_loop >= 0 && ctx->n_after_loop >= n_pending;
 }
 
 bool common_reasoning_budget_force(struct llama_sampler * smpl) {

@@ -118,6 +118,7 @@ class ServerProcess:
     jinja: bool | None = None
     reasoning_format: Literal['deepseek', 'none', 'nothink'] | None = None
     reasoning: Literal['on', 'off', 'auto'] | None = None
+    reasoning_budget_per_reply: bool = False
     chat_template: str | None = None
     chat_template_file: str | None = None
     json_schema: str | None = None
@@ -257,6 +258,8 @@ class ServerProcess:
             server_args.extend(["--reverse-prompt", self.reverse_prompt])
         if self.slot_save_path:
             server_args.extend(["--slot-save-path", self.slot_save_path])
+        if self.reasoning_budget_per_reply:
+            server_args.append("--reasoning-budget-per-reply")
         if self.n_ga:
             server_args.extend(["--grp-attn-n", self.n_ga])
         if self.n_ga_w:

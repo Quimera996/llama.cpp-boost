@@ -3833,6 +3833,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
     add_opt(common_arg(
+        {"--reasoning-budget-per-reply"},
+        {"--no-reasoning-budget-per-reply"},
+        "share the reasoning budget between all thinking blocks of a reply, there is no more thinking after it is used up;\n"
+        "if disabled, each block gets the full budget (default: disabled)",
+        [](common_params & params, bool value) {
+            params.sampling.reasoning_budget_per_reply = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_PER_REPLY"));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {

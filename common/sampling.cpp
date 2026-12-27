@@ -355,7 +355,9 @@ struct common_sampler * common_sampler_init(
             {params.reasoning_budget_start},
             params.reasoning_budget_end,
             params.reasoning_budget_forced,
-            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
+            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens,
+            REASONING_BUDGET_IDLE,
+            params.reasoning_budget_per_reply && params.reasoning_budget_tokens >= 0);
 
         for (const auto & token : prefill_tokens) {
             llama_sampler_accept(rbudget, token);
@@ -913,6 +915,10 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
     }
 
     return common_reasoning_budget_force(gsmpl->rbudget);
+}
+
+bool common_sampler_reasoning_budget_is_looping(const struct common_sampler * gsmpl, int32_t n_pending) {
+    return gsmpl && common_reasoning_budget_is_looping(gsmpl->rbudget, n_pending);
 }
 
 // helpers

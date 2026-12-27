@@ -958,3 +958,47 @@ def test_prompt_cache_used_when_slot_holds_a_shorter_prefix():
     n_reuse, n_cached = completion_cached(PROMPT_LONG, id_slot=1)
     assert n_cached == n_cold - n_reuse
     assert n_reuse < n_cold - n_short
+
+
+@pytest.mark.parametrize("flag,field,per_reply", [
+    (False, None,  False),
+    (True,  None,  True),
+    (False, True,  True),
+    (True,  False, False),
+])
+def test_reasoning_budget_per_reply(flag, field, per_reply):
+    global server
+    server.reasoning_budget_per_reply = flag
+    server.start()
+
+    # tags of one token each
+    tags = []
+    for text in "abcdefghijklmnopqrstuvwxyz":
+        res = server.make_request("POST", "/tokenize", data={"content": text})
+        assert res.status_code == 200
+        if len(res.body["tokens"]) == 1:
+            tags.append((text, res.body["tokens"][0]))
+    (start, id_start), (end, id_end), (_, id_text) = tags[:3]
+
+    # the model always wants to think, and writes text if it cannot
+    data = {
+        "prompt": "hello",
+        "n_predict": 12,
+        "temperature": 0.0,
+        "return_tokens": True,
+        "reasoning_budget_tokens": 3,
+        "reasoning_budget_start_tag": start,
+        "reasoning_budget_end_tags": [end],
+        "reasoning_budget_message": "",
+        "logit_bias": [[id_start, 1000], [id_text, 500]],
+    }
+    if field is not None:
+        data["reasoning_budget_per_reply"] = field
+    res = server.make_request("POST", "/completion", data=data)
+    assert res.status_code == 200
+
+    block = [id_start] * 4 + [id_end]
+    if per_reply:
+        assert res.body["tokens"] == block + [id_text] * 7
+    else:
+        assert res.body["tokens"] == block + block + [id_start] * 2
