@@ -4455,7 +4455,7 @@ static uint64_t ggml_backend_cuda_moe_vec_small_k_launches(ggml_backend_dev_t de
 
 // For tests: see ggml_cuda_counted, and the compute capability of the device.
 static uint64_t ggml_backend_cuda_counted_launches(ggml_backend_dev_t dev, const char * variant, int * cc) {
-    static const char * names[GGML_CUDA_COUNTED_N] = { "top_k_rows_warp" };
+    static const char * names[GGML_CUDA_COUNTED_N] = { "top_k_rows_warp", "iq_sign_table" };
     *cc = ggml_cuda_info().devices[((ggml_backend_cuda_device_context *) dev->context)->device].cc;
     for (int i = 0; i < GGML_CUDA_COUNTED_N; ++i) {
         if (strcmp(variant, names[i]) == 0) {

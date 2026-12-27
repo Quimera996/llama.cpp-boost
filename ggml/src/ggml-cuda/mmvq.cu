@@ -42,7 +42,8 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
-static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) {
+// sign_table: see negate_ksigns, for the types with 7 stored signs per 8 weights
+static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type, bool sign_table = false) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return vec_dot_q1_0_q8_1;
         case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
@@ -60,10 +61,10 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
         case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
         case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
-        case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1;
-        case GGML_TYPE_IQ2_XS:  return vec_dot_iq2_xs_q8_1;
+        case GGML_TYPE_IQ2_XXS: return sign_table ? vec_dot_iq2_xxs_q8_1<true> : vec_dot_iq2_xxs_q8_1<false>;
+        case GGML_TYPE_IQ2_XS:  return sign_table ? vec_dot_iq2_xs_q8_1<true> : vec_dot_iq2_xs_q8_1<false>;
         case GGML_TYPE_IQ2_S:   return vec_dot_iq2_s_q8_1;
-        case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1;
+        case GGML_TYPE_IQ3_XXS: return sign_table ? vec_dot_iq3_xxs_q8_1<true> : vec_dot_iq3_xxs_q8_1<false>;
         case GGML_TYPE_IQ1_S:   return vec_dot_iq1_s_q8_1;
         case GGML_TYPE_IQ1_M:   return vec_dot_iq1_m_q8_1;
         case GGML_TYPE_IQ4_NL:  return vec_dot_iq4_nl_q8_1;
@@ -1387,7 +1388,7 @@ static constexpr __host__ __device__ int mmvq_moe_small_k_rows_per_block(const b
 }
 
 // the sums of MMVQ_MOE_SMALL_K_ROWS rows of x with y, for lane i in row i
-template <ggml_type type, bool two_chunks>
+template <ggml_type type, bool two_chunks, bool sign_table>
 static __device__ __forceinline__ void mmvq_moe_small_k_sum(
         const void * __restrict__ x, const block_q8_1 * __restrict__ y, const int kbx_offset, const int stride_row_x,
         const int blocks_per_row_x, const int lane, float (&sum)[MMVQ_MOE_SMALL_K_ROWS]) {
@@ -1397,7 +1398,7 @@ static __device__ __forceinline__ void mmvq_moe_small_k_sum(
     constexpr int lanes = mmvq_moe_small_k_lanes(two_chunks);
     constexpr int rows  = MMVQ_MOE_SMALL_K_ROWS;
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type, sign_table);
 
 #pragma unroll
     for (int i = 0; i < rows; ++i) {
@@ -1427,7 +1428,7 @@ static __device__ __forceinline__ void mmvq_moe_small_k_sum(
 
 // swiglu: x is the up projection, times the SiLU of the gate projection
 // ids: null for a MUL_MAT
-template <ggml_type type, bool two_chunks, bool swiglu>
+template <ggml_type type, bool two_chunks, bool swiglu, bool sign_table>
 __launch_bounds__(MMVQ_MOE_SMALL_K_NWARPS*WARP_SIZE, 1)
 static __global__ void mul_mat_vec_q_moe_small_k(
         const void * vx_ptr, const void * vgate_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
@@ -1464,11 +1465,11 @@ static __global__ void mul_mat_vec_q_moe_small_k(
     const int kbx_offset = id*stride_channel_x + row0*stride_row_x;
 
     float sum[rows];
-    mmvq_moe_small_k_sum<type, two_chunks>(vx, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum);
+    mmvq_moe_small_k_sum<type, two_chunks, sign_table>(vx, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum);
 
     [[maybe_unused]] float sum_gate[rows];
     if constexpr (swiglu) {
-        mmvq_moe_small_k_sum<type, two_chunks>(vgate, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum_gate);
+        mmvq_moe_small_k_sum<type, two_chunks, sign_table>(vgate, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum_gate);
     }
 
 #pragma unroll
@@ -1508,8 +1509,19 @@ static bool mul_mat_vec_q_moe_small_k_launch(
     const dim3 block_nums(nrows_x / rows_per_block, nchannels_dst);
     const dim3 block_dims(WARP_SIZE, MMVQ_MOE_SMALL_K_NWARPS);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_small_k<type, two_chunks, swiglu>, launch_params,
-        vx, vgate, vy, ids, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
+    const auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, launch_params,
+            vx, vgate, vy, ids, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
+    };
+    if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_XXS) {
+        static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_IQ_SIGN_TABLE");
+        if (!disabled) {
+            ggml_cuda_counted_launches(GGML_CUDA_COUNTED_IQ_SIGN_TABLE)++;
+            launch(mul_mat_vec_q_moe_small_k<type, two_chunks, swiglu, true>);
+            return true;
+        }
+    }
+    launch(mul_mat_vec_q_moe_small_k<type, two_chunks, swiglu, false>);
     return true;
 }
 

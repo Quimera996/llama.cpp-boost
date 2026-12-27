@@ -730,6 +730,8 @@ struct test_mul_mat_id_layout : public test_case {
     int                cc          = 0;
     uint64_t           n_launches  = 0;
 
+    cuda_variant_check sign_table = cuda_variant_check("iq_sign_table");
+
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_ID_LAYOUT";
@@ -767,7 +769,9 @@ struct test_mul_mat_id_layout : public test_case {
             printf("no launch counter ");
             return INFINITY;
         }
-        return res;
+        const bool expect_table = expect_one_warp() && !env_flag("GGML_CUDA_DISABLE_IQ_SIGN_TABLE") &&
+            (type_a == GGML_TYPE_IQ2_XXS || type_a == GGML_TYPE_IQ2_XS || type_a == GGML_TYPE_IQ3_XXS);
+        return sign_table.ok(expect_table) ? res : INFINITY;
     }
 
     double max_err(ggml_backend_t backend) override {
@@ -850,6 +854,7 @@ struct test_mul_mat_id_layout : public test_case {
         if (launches_fn) {
             n_launches = launches_fn(dev, &cc);
         }
+        sign_table.start(ctx);
     }
 };
 

@@ -95,6 +95,7 @@ bool ggml_cuda_env_flag(const char * name);
 // for tests: how often the calling thread launched a kernel variant that gives the same results as the one it replaces
 enum ggml_cuda_counted {
     GGML_CUDA_COUNTED_TOP_K_ROWS_WARP, // row lists with a warp per pick
+    GGML_CUDA_COUNTED_IQ_SIGN_TABLE,   // experts of one token, the signs of IQ2_XXS, IQ2_XS and IQ3_XXS from a table
     GGML_CUDA_COUNTED_N,
 };
 uint64_t & ggml_cuda_counted_launches(ggml_cuda_counted variant);

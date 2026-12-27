@@ -971,8 +971,45 @@ static __device__ __forceinline__ uint32_t unpack_ksigns_bits(const uint8_t v) {
     return v ^ ((__popc(v) & 1) << 7);
 }
 
+// What negate_bytes makes of the signs of 7 stored bits: the masks for weights 0-3 and 4-7, then the ones for them.
+struct ksigns_negate_table {
+    __align__(16) uint32_t words[128][4];
+};
+
+static constexpr ksigns_negate_table make_ksigns_negate_table() {
+    ksigns_negate_table res = {};
+    for (int v = 0; v < 128; ++v) {
+        int parity = 0;
+        for (int i = 0; i < 7; ++i) {
+            parity ^= (v >> i) & 1;
+        }
+        const int signs = v | (parity << 7);
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t sign = (signs >> i) & 1;
+            res.words[v][i/4 + 0] |= (sign*0xFF) << (8*(i%4));
+            res.words[v][i/4 + 2] |=  sign       << (8*(i%4));
+        }
+    }
+    return res;
+}
+
+static constexpr __device__ ksigns_negate_table ksigns_negate = make_ksigns_negate_table();
+
+// Negates the bytes of g by the 7 stored bits v. The table takes one load in place of about 10 integer instructions.
+template <bool sign_table>
+static __device__ __forceinline__ uint2 negate_ksigns(const uint2 g, const uint8_t v) {
+    if constexpr (sign_table) {
+        const uint4 s = *(const uint4 *) ksigns_negate.words[v & 127];
+        return make_uint2((g.x ^ s.x) + s.z, (g.y ^ s.y) + s.w);
+    } else {
+        const uint32_t signs = unpack_ksigns_bits(v);
+        return make_uint2(negate_bytes(g.x, signs & 0xF), negate_bytes(g.y, signs >> 4));
+    }
+}
+
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 
+template <bool sign_table = false>
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -985,16 +1022,13 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
-        const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
-        const uint32_t signs = unpack_ksigns_bits(aux32 >> (7 * k0 / 2));
+        const uint2 grid = negate_ksigns<sign_table>(((const uint2*)iq2xxs_grid)[aux8[k0/2]], aux32 >> (7 * k0 / 2));
 
-        const int grid0 = negate_bytes(grid_pos.x, signs & 0xF);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
-        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
+        sumi = ggml_cuda_dp4a(grid.x, u0, sumi);
 
-        const int grid1 = negate_bytes(grid_pos.y, signs >> 4);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
-        sumi = ggml_cuda_dp4a(grid1, u1, sumi);
+        sumi = ggml_cuda_dp4a(grid.y, u1, sumi);
     }
 
     const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
@@ -1005,6 +1039,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 
 #define VDR_IQ2_XS_Q8_1_MMVQ 2
 
+template <bool sign_table = false>
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1019,21 +1054,17 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     int sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
-        const uint32_t signs = unpack_ksigns_bits(q2[l0/2] >> 9);
+        const uint2 grid = negate_ksigns<sign_table>(((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF], q2[l0/2] >> 9);
 
-        const int grid_l = negate_bytes(grid_pos.x, signs & 0xF);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-
-        const int grid_h = negate_bytes(grid_pos.y, signs >> 4);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
         if (l0 < 4) {
-            sumi0 = ggml_cuda_dp4a(grid_l, u0, sumi0);
-            sumi0 = ggml_cuda_dp4a(grid_h, u1, sumi0);
+            sumi0 = ggml_cuda_dp4a(grid.x, u0, sumi0);
+            sumi0 = ggml_cuda_dp4a(grid.y, u1, sumi0);
         } else {
-            sumi1 = ggml_cuda_dp4a(grid_l, u0, sumi1);
-            sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
+            sumi1 = ggml_cuda_dp4a(grid.x, u0, sumi1);
+            sumi1 = ggml_cuda_dp4a(grid.y, u1, sumi1);
         }
     }
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
@@ -1087,6 +1118,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 
 #define VDR_IQ3_XXS_Q8_1_MMVQ 2
 
+template <bool sign_table = false>
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1099,19 +1131,13 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
-        const uint32_t signs = unpack_ksigns_bits(aux32 >> (7*l0/2));
-
-        const int grid_l = negate_bytes(grid_pos.x, signs & 0xF);
+        const uint2 grid = negate_ksigns<sign_table>(make_uint2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]), aux32 >> (7*l0/2));
 
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-
-        const int grid_h = negate_bytes(grid_pos.y, signs >> 4);
-
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
-        sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
-        sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+        sumi = ggml_cuda_dp4a(grid.x, u0, sumi);
+        sumi = ggml_cuda_dp4a(grid.y, u1, sumi);
     }
 
     const int ls = aux32 >> 28;
