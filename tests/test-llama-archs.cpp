@@ -2274,6 +2274,118 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// QWEN4EXP: the graph computes the pool tables of the sparse attention for one sequence without gaps, a context for several
+// sequences and all other layouts upload them (llama_memory_hybrid_idx::kpool_is_regular). Both must give the same bits on
+// every device: a prompt, single tokens, a saved and restored state, a second sequence in the same cache, and a cache filled
+// to its last cell.
+static int test_qwen4_pool_tables(const size_t seed, const float stdev, const char * target_backend) {
+    static const char * env_disable = "LLAMA_QSA_POOL_TABLES_DISABLE";
+
+    const auto set_disabled = [](bool disabled) {
+#ifdef _WIN32
+        _putenv_s(env_disable, disabled ? "1" : "");
+#else
+        if (disabled) {
+            setenv(env_disable, "1", 1);
+        } else {
+            unsetenv(env_disable);
+        }
+#endif
+    };
+
+    const uint32_t n_ctx = 512;
+    const std::vector<llama_token> tokens = get_tokens(n_ctx, 128, seed);
+
+    // the ARANGE nodes show which way the tables came. The graph only computes them for a device whose flash attention takes lists of
+    // rows, which this op makes: with masks, the tables of all devices are uploaded
+    struct node_count {
+        int arange = 0;
+        int lists  = 0;
+    };
+    const auto count_nodes = [](ggml_tensor * t, bool ask, void * user_data) {
+        node_count & n = *(node_count *) user_data;
+        n.arange += ask && t->op == GGML_OP_ARANGE;
+        n.lists  += ask && t->type == GGML_TYPE_I32 && strcmp(ggml_op_desc(t), "ggml_internal_top_k_rows") == 0;
+        return false;
+    };
+
+    const auto run = [&](ggml_backend_dev_t dev, uint32_t n_seq, bool disabled, node_count & n_nodes) {
+        set_disabled(disabled);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        // fewer than the blocks of the cache, so that the selection is a real one
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 64);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev });
+
+        llama_context_params params = llama_context_default_params();
+        params.n_ctx             = n_ctx*n_seq;
+        params.n_ubatch          = 64;
+        params.n_seq_max         = n_seq;
+        params.kv_unified        = n_seq > 1; // sequences in caches of their own do not attend through row lists
+        params.n_threads         = 4;
+        params.n_threads_batch   = 4;
+        params.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.cb_eval           = count_nodes;
+        params.cb_eval_user_data = &n_nodes;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        std::vector<float> res;
+        const auto decode = [&](llama_seq_id seq, uint32_t p0, uint32_t n) {
+            decode_range(lctx.get(), tokens.data() + p0, n, p0, seq, false);
+            const float * logits = llama_get_logits_ith(lctx.get(), -1);
+            res.insert(res.end(), logits, logits + n_vocab);
+        };
+
+        decode(0, 0, 301);
+        for (uint32_t p = 301; p < 330; ++p) {
+            decode(0, p, 1);
+        }
+        std::vector<uint8_t> state(llama_state_seq_get_size(lctx.get(), 0));
+        llama_state_seq_get_data(lctx.get(), state.data(), state.size(), 0);
+        for (uint32_t p = 330; p < 340; ++p) {
+            decode(0, p, 1);
+        }
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, -1, -1) ||
+                llama_state_seq_set_data(lctx.get(), state.data(), state.size(), 0) == 0) {
+            throw std::runtime_error("failed to restore the state");
+        }
+        for (uint32_t p = 330; p < 360; ++p) {
+            decode(0, p, 1);
+            if (n_seq > 1) {
+                decode(1, p - 330, 1);
+            }
+        }
+        decode(0, 360, 140);
+        for (uint32_t p = 500; p < n_ctx; ++p) {
+            decode(0, p, 1);
+        }
+        return res;
+    };
+
+    int n_failed = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (target_backend != nullptr && strcmp(target_backend, ggml_backend_dev_name(dev)) != 0) {
+            continue;
+        }
+        for (uint32_t n_seq : { 1, 2 }) {
+            node_count n[2];
+            const std::vector<float> computed = run(dev, n_seq, false, n[0]);
+            const std::vector<float> uploaded = run(dev, n_seq, true,  n[1]);
+            const bool ok = computed.size() == uploaded.size() && memcmp(computed.data(), uploaded.data(), computed.size()*sizeof(float)) == 0 &&
+                (n[0].arange > 0) == (n_seq == 1 && n[0].lists > 0) && n[1].arange == 0;
+            LOG("qwen4exp pool tables, %s, %u sequence(s): %s (%d and %d ARANGE nodes%s)\n",
+                ggml_backend_dev_name(dev), n_seq, ok ? "same bits" : "FAIL", n[0].arange, n[1].arange, n[0].lists > 0 ? "" : ", no row lists");
+            n_failed += !ok;
+        }
+    }
+    set_disabled(false);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2414,6 +2526,9 @@ int main(int argc, char ** argv) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_QWEN4EXP) && test_qwen4_pool_tables(seed, stdev, target_backend) != 0) {
+            return 1;
+        }
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
         }

@@ -102,6 +102,10 @@ public:
     // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
     uint32_t kpool_n_max() const;
 
+    // Whether every pool k is the cells kpool*k .. kpool*k + kpool - 1 of the first stream: one sequence without gaps.
+    // The graph can then compute the pool tables, which grow with the chat, by itself.
+    bool kpool_is_regular() const;
+
     // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
     bool kpool_reserve_stale() const { return kpool_stale; }
     void kpool_reserve_done() { kpool_stale = false; }
@@ -145,6 +149,8 @@ private:
 
     // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
     bool kpool_shared_update(const std::vector<llama_ubatch> & ubatches);
+
+    const bool kpool_regular; // kpool_is_regular() is allowed
 
     bool kpool_shared = false; // kpool_n_max() is per sequence
     bool kpool_stale  = false;
@@ -213,7 +219,10 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_cells    () const; // Size of the indexer cache per stream.
+    bool     get_kpool_regular() const; // set_input_kpool can go without pool_cells and pool_idxs, see kpool_is_regular
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    // pool_cells and pool_idxs are both null if the graph computes them, see get_kpool_regular
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

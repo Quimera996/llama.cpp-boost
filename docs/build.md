@@ -340,6 +340,7 @@ These environment variables turn off kernels and fusions, e.g. to compare speed 
 | `GGML_CUDA_DISABLE_SCALE_SILU_FUSION` | the fusion of SCALE and SILU in the hyper-connections of Qwen4 |
 | `GGML_CUDA_DISABLE_SIGMOID_MUL_ADD_FUSION` | the fusion that adds a gated shared expert |
 | `GGML_CUDA_DISABLE_CONVERT_HC` | sharing the 8-bit rows of the hyper-connections between matrix multiplications |
+| `LLAMA_QSA_POOL_TABLES_DISABLE` | computing the pool tables of the sparse attention of Qwen4 in the graph, on all backends |
 
 ### Peer Access
 
