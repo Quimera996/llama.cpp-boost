@@ -300,6 +300,13 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# the pool inputs of Qwen4, uses internals of the library as test-kv-cache does
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(test-qsa-pool-list.cpp LABEL behavior ARGS "${MODEL_DIR}")
+    target_include_directories(test-qsa-pool-list PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    set_tests_properties(test-qsa-pool-list PROPERTIES FIXTURES_REQUIRED generate-models)
+endif()
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

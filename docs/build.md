@@ -362,6 +362,7 @@ The same style of switch exists for steps on the host:
 |---|---|
 | `LLAMA_TOP_K_PRESELECT_DISABLE` | selecting the top-k candidates from the raw scores before the sampler chain. It is only used when the top-k sampler is the first active one, k is at most 128 and the result cannot differ: with equal scores at the border, penalties, logit bias, a forced end of thinking, a word that the grammar rejects, or `n_probs`, the chain gets the full list |
 | `LLAMA_SERVER_LAZY_WORKER_DISABLE` | leaving the queue worker of the server asleep during a decode for which no task arrives |
+| `LLAMA_QSA_POOL_LIST_DISABLE` | the list of the new pools of the sparse attention of Qwen4. Without it each batch goes through all pools of the chat and clears a table for the whole context |
 
 ### Peer Access
 

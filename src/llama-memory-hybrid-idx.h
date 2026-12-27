@@ -224,6 +224,7 @@ public:
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     uint32_t get_n_cells    () const; // Size of the indexer cache per stream.
     bool     get_kpool_regular() const; // set_input_kpool can go without pool_cells and pool_idxs, see kpool_is_regular
+    uint32_t get_n_kpool_pass() const { return n_kpool_pass; } // pools that the last set_input_kpool() went through, for tests
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // pool_cells and pool_idxs are both null if the graph computes them, see get_kpool_regular
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
@@ -260,6 +261,8 @@ private:
 
     // unique_ptr because kpool_state is incomplete here.
     std::unique_ptr<kpool_state> kpool_st;
+
+    mutable uint32_t n_kpool_pass = 0;
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
