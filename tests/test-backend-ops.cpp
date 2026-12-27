@@ -7976,6 +7976,7 @@ struct test_mul_mat_id : public test_case {
 
 // MUL_MAT_ID for one token minus the MUL_MAT of each used expert. The CUDA backend has more than one layout for the former
 // (mul_mat_vec_q_moe_small_k) and they must agree with the MUL_MAT kernel bit for bit, so there every difference must be 0.
+// scale: a factor per expert, which the one-warp layout applies itself, against a MUL after the MUL_MAT
 struct test_mul_mat_id_layout : public test_case {
     const ggml_type type_a;
     const int     n_mats;
@@ -7983,23 +7984,36 @@ struct test_mul_mat_id_layout : public test_case {
     const bool    b; // broadcast b matrix
     const int64_t m;
     const int64_t k;
+    const bool    scale;
 
-    // CUDA only: counts the launches of the one-warp layout
+    // CUDA only: counts the launches of the one-warp layout, and those that applied the scale
     typedef uint64_t (*launches_t)(ggml_backend_dev_t dev, int * cc);
+    typedef uint64_t (*scaled_t)();
     launches_t         launches_fn = nullptr;
+    scaled_t           scaled_fn   = nullptr;
     ggml_backend_dev_t dev         = nullptr;
     int                cc          = 0;
     uint64_t           n_launches  = 0;
+    uint64_t           n_scaled    = 0;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_ID_LAYOUT";
     }
 
-    // the condition in mul_mat_vec_q_moe_small_k_try for compute capability 8.9, whole blocks of 16 rows and at most 3 loops
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, n_mats, n_used, b, m, k, scale);
+    }
+
+    // the condition in ggml_cuda_moe_vec_small_k_fits for compute capability 8.9, whole blocks of 16 rows and at most 3 loops
     bool expect_one_warp() const {
         return getenv("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") == nullptr && k <= 3*32*32 && m % 16 == 0 &&
             (type_a == GGML_TYPE_IQ2_XXS || type_a == GGML_TYPE_IQ2_XS || type_a == GGML_TYPE_IQ2_S || type_a == GGML_TYPE_Q2_0);
+    }
+
+    bool expect_scaled() const {
+        const char * disable = getenv("GGML_CUDA_DISABLE_MOE_SCALE_FOLD");
+        return scale && expect_one_warp() && (disable == nullptr || atoi(disable) == 0);
     }
 
     bool run_whole_graph() override { return true; }
@@ -8014,11 +8028,16 @@ struct test_mul_mat_id_layout : public test_case {
             }
             res = std::max(res, std::fabs((double) a[i]));
         }
-        if (launches_fn) {
+        if (launches_fn && scaled_fn) {
             const bool one_warp = launches_fn(dev, &cc) != n_launches;
+            const bool scaled   = scaled_fn() != n_scaled;
             printf("[%s layout] ", one_warp ? "one-warp" : "table");
             if (cc == 890 && one_warp != expect_one_warp()) {
                 printf("expected the %s layout ", one_warp ? "table" : "one-warp");
+                return INFINITY;
+            }
+            if (cc == 890 && scaled != expect_scaled()) {
+                printf("the kernel %s the scale ", scaled ? "applied" : "did not apply");
                 return INFINITY;
             }
         } else if (dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
@@ -8034,8 +8053,8 @@ struct test_mul_mat_id_layout : public test_case {
         return strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 ? 0.0 : 1e-1;
     }
 
-    test_mul_mat_id_layout(ggml_type type_a, int n_mats, int n_used, bool b, int64_t m, int64_t k)
-        : type_a(type_a), n_mats(n_mats), n_used(n_used), b(b), m(m), k(k) {
+    test_mul_mat_id_layout(ggml_type type_a, int n_mats, int n_used, bool b, int64_t m, int64_t k, bool scale = false)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), b(b), m(m), k(k), scale(scale) {
         GGML_ASSERT(n_used <= n_mats);
     }
 
@@ -8052,15 +8071,23 @@ struct test_mul_mat_id_layout : public test_case {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, b ? 1 : n_used, 1);
         ggml_set_name(x, "x");
 
+        ggml_tensor * s = scale ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
+        if (s) {
+            ggml_set_name(s, "s");
+        }
+
         ggml_tensor * ref = nullptr;
         for (int i = 0; i < n_used; i++) {
             ggml_tensor * a_i = ggml_view_2d(ctx, as, k, m, as->nb[1], expert(i)*as->nb[2]);
             ggml_tensor * x_i = ggml_view_2d(ctx, x, k, 1, x->nb[1], (b ? 0 : i)*x->nb[1]);
             ggml_tensor * cur = ggml_mul_mat(ctx, a_i, x_i);
+            if (s) {
+                cur = ggml_mul(ctx, cur, ggml_view_1d(ctx, s, 1, expert(i)*s->nb[0]));
+            }
             ref = ref ? ggml_concat(ctx, ref, cur, 1) : cur;
         }
 
-        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat_id(ctx, as, x, ids), ref);
+        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat_id_ext(ctx, as, x, ids, s, nullptr), ref);
         ggml_set_name(out, "out");
         return out;
     }
@@ -8080,8 +8107,11 @@ struct test_mul_mat_id_layout : public test_case {
         }
         launches_fn = dev ? (launches_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
             "ggml_backend_cuda_moe_vec_small_k_launches") : nullptr;
-        if (launches_fn) {
+        scaled_fn = dev ? (scaled_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+            "ggml_backend_cuda_moe_vec_small_k_scaled") : nullptr;
+        if (launches_fn && scaled_fn) {
             n_launches = launches_fn(dev, &cc);
+            n_scaled   = scaled_fn();
         }
     }
 };
@@ -16161,8 +16191,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t m : {36, 48, 2300, 2304}) {
         for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
             test_cases.emplace_back(new test_mul_mat_id_layout(type,          10, 8, true,  m, 2304));
+            test_cases.emplace_back(new test_mul_mat_id_layout(type,          10, 8, true,  m, 2304, true));
         }
         test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_Q2_0,    10, 8, false, m, 1152));
+        test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_Q2_0,    10, 8, false, m, 1152, true));
+    }
+
+    // a scale with a K that is too large for the layout, and with a type that it does not have
+    test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_IQ2_S, 5, 3, true, 64, 3328, true));
+    test_cases.emplace_back(new test_mul_mat_id_layout(GGML_TYPE_Q4_0,  5, 3, true, 64, 2304, true));
+    // of these scales the layout can only apply the first one: the others are not contiguous, or have a factor per row and expert
+    for (int scale_gran : {1, 2}) {
+        for (bool scale_view : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 4, 2, true, 64, 1, 256, 0, false, false, scale_gran, scale_view));
+        }
     }
 
     // One token and rows that do not fill the last block of 4. The result is a multiple of 128 bytes, so that the sentinel

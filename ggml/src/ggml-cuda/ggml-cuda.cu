@@ -2433,11 +2433,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
     // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
-        ggml_is_contiguous(ggml_get_src_scale(dst, 0));
+    const bool scale_per_expert = ggml_get_src_scale(dst, 0) != NULL &&
+        ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] && ggml_is_contiguous(ggml_get_src_scale(dst, 0));
+    const bool scale_fold = scale_per_expert && src0->type == GGML_TYPE_NVFP4;
+    // and so can the one-warp layout of mmvq for one token. GGML_CUDA_DISABLE_MOE_SCALE_FOLD=1: not there
+    static const bool fold_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MOE_SCALE_FOLD");
+    const bool scale_fold_one_warp = scale_per_expert && !fold_disabled && ne2 == 1 &&
+        ggml_cuda_moe_vec_small_k_fits(src0->type, ne00, ne01, cc);
     ggml_cuda_mm_fusion_args_host fusion = {};
-    if (scale_fold) {
+    if (scale_fold || scale_fold_one_warp) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
@@ -2452,7 +2456,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
-                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+                    const bool fold = scale_fold_one_warp || (scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst));
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
                 }
@@ -5041,6 +5045,11 @@ static uint64_t ggml_backend_cuda_moe_vec_small_k_launches(ggml_backend_dev_t de
     return ggml_cuda_moe_vec_small_k_launches();
 }
 
+// For tests: how many of these launches applied the scales of the experts.
+static uint64_t ggml_backend_cuda_moe_vec_small_k_scaled() {
+    return ggml_cuda_moe_vec_small_k_scaled();
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5071,6 +5080,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_vec_small_k_launches") == 0) {
         return (void *)ggml_backend_cuda_moe_vec_small_k_launches;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_vec_small_k_scaled") == 0) {
+        return (void *)ggml_backend_cuda_moe_vec_small_k_scaled;
     }
     return nullptr;
 }

@@ -94,13 +94,14 @@ In a chat without gaps, cell p of the cache holds position p. Then the banded de
 
 ## Expert matmuls for one token
 
-An expert has short rows, so many threads of the general kernel have nothing to do. On compute capability 8.9 one warp now computes four rows of an expert. The signs of IQ2 weights are decoded with fewer instructions. The results have the same bits.
+An expert has short rows, so many threads of the general kernel have nothing to do. On compute capability 8.9 one warp now computes four rows of an expert. The signs of IQ2 weights are decoded with fewer instructions. The results have the same bits. One scale for each expert (`.scale` weights) is applied in the same kernel.
 
 The layout covers IQ2_XXS, IQ2_XS, IQ2_S and Q2_0 with rows of up to 3,072 values and a multiple of 16 rows.
 
 | Variable | Effect |
 |---|---|
 | `GGML_CUDA_DISABLE_MOE_VEC_SMALL_K` | with any value, even 0: the general kernel. The sign decode stays |
+| `GGML_CUDA_DISABLE_MOE_SCALE_FOLD=1` | the scale in a kernel of its own |
 
 ## Q, K and V of a token in one kernel
 

@@ -1140,6 +1140,7 @@ static __global__ void mul_mat_vec_q_moe(
 // reduction: every row is the same bit for bit, without idle warps, shared memory and the barrier.
 // Layout from mul_mat_vec_q_ink1w of TernaryNet's llama.cpp fork (MIT), there for its ternary types only.
 // ggml-org/llama.cpp #34747 (MIT) is the same idea with one row per warp; it leaves K = 2304 without fusion as it was.
+// x_scale: one factor per expert or nullptr, the same rounding as in mul_mat_scale_id
 // Grid: (nrows_x / (MMVQ_MOE_SMALL_K_NWARPS*MMVQ_MOE_SMALL_K_ROWS), nchannels_dst), whole blocks only.
 #define MMVQ_MOE_SMALL_K_NWARPS 4
 #define MMVQ_MOE_SMALL_K_ROWS   4 // per warp, 1 and 8 were slower for IQ2_XXS on an RTX 4070
@@ -1147,7 +1148,7 @@ static __global__ void mul_mat_vec_q_moe(
 template <ggml_type type, int n_iter>
 __launch_bounds__(MMVQ_MOE_SMALL_K_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe_small_k(
-        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const float * x_scale, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
@@ -1176,6 +1177,9 @@ static __global__ void mul_mat_vec_q_moe_small_k(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y;
     const int64_t kbx_offset = int64_t(channel_x)*stride_channel_x + int64_t(row0)*stride_row_x;
 
+    // only for the lanes that write a row
+    const float scale = x_scale && lane < rows_per_warp ? x_scale[channel_x] : 1.0f;
+
     float tmp[rows_per_warp] = {0.0f};
 
 #pragma unroll
@@ -1199,15 +1203,20 @@ static __global__ void mul_mat_vec_q_moe_small_k(
     for (int i = 0; i < rows_per_warp; ++i) {
         const float sum = warp_reduce_sum<warp_size>(tmp[i]);
         if (lane == i) {
-            dst[i] = sum;
+            dst[i] = sum*scale;
         }
     }
 }
 
 static thread_local uint64_t mmvq_moe_small_k_launches = 0;
+static thread_local uint64_t mmvq_moe_small_k_scaled   = 0;
 
 uint64_t ggml_cuda_moe_vec_small_k_launches() {
     return mmvq_moe_small_k_launches;
+}
+
+uint64_t ggml_cuda_moe_vec_small_k_scaled() {
+    return mmvq_moe_small_k_scaled;
 }
 
 // a lane of mul_mat_vec_q_moe_small_k takes 32 weights in an iteration
@@ -1215,7 +1224,7 @@ static int mmvq_moe_small_k_n_iter(const int64_t ncols_x) {
     return (ncols_x + 32*WARP_SIZE - 1) / (32*WARP_SIZE);
 }
 
-static bool mmvq_moe_small_k_fits(const ggml_type type, const int64_t ncols_x, const int64_t nrows_x, const int cc) {
+bool ggml_cuda_moe_vec_small_k_fits(const ggml_type type, const int64_t ncols_x, const int64_t nrows_x, const int cc) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") != nullptr;
     return !disabled && cc == GGML_CUDA_CC_ADA_LOVELACE && get_device_table_id(cc) == MMVQ_PARAMETERS_GENERIC &&
         (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q2_0) &&
@@ -1225,35 +1234,36 @@ static bool mmvq_moe_small_k_fits(const ggml_type type, const int64_t ncols_x, c
 
 template <ggml_type type, int n_iter>
 static void mul_mat_vec_q_moe_small_k_launch(
-        const void * vx, const void * vy, const int32_t * ids, float * dst,
+        const void * vx, const void * vy, const int32_t * ids, const float * x_scale, float * dst,
         const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const int nchannels_dst, cudaStream_t stream) {
     mmvq_moe_small_k_launches++;
+    mmvq_moe_small_k_scaled += x_scale != nullptr;
 
     const dim3 block_nums(nrows_x / (MMVQ_MOE_SMALL_K_NWARPS*MMVQ_MOE_SMALL_K_ROWS), nchannels_dst);
     const dim3 block_dims(WARP_SIZE, MMVQ_MOE_SMALL_K_NWARPS);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
     ggml_cuda_kernel_launch(mul_mat_vec_q_moe_small_k<type, n_iter>, launch_params,
-        vx, vy, ids, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
+        vx, vy, ids, x_scale, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
 }
 
-// Launches mul_mat_vec_q_moe_small_k if it covers this MUL_MAT_ID (mmvq_moe_small_k_fits), which would take the small_k
+// Launches mul_mat_vec_q_moe_small_k if it covers this MUL_MAT_ID (ggml_cuda_moe_vec_small_k_fits), which would take the small_k
 // layout of mul_mat_vec_q. Only for the types and the compute capability it was measured on.
 // GGML_CUDA_DISABLE_MOE_VEC_SMALL_K with any value, even 0, keeps the old layout (as GGML_CUDA_DISABLE_MOE_VEC_ROWS4 below).
 template <ggml_type type>
 static bool mul_mat_vec_q_moe_small_k_try(
-        const void * vx, const void * vy, const int32_t * ids, float * dst,
+        const void * vx, const void * vy, const int32_t * ids, const float * x_scale, float * dst,
         const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const int nchannels_dst, const int cc, cudaStream_t stream) {
     if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q2_0) {
         static_assert(ggml_cuda_type_traits<type>::qk * get_vdr_mmvq(type) / ggml_cuda_type_traits<type>::qi == 32, "see mmvq_moe_small_k_n_iter");
-        if (!mmvq_moe_small_k_fits(type, ncols_x, nrows_x, cc)) {
+        if (!ggml_cuda_moe_vec_small_k_fits(type, ncols_x, nrows_x, cc)) {
             return false;
         }
 
-#define MMVQ_MOE_SMALL_K_LAUNCH(N) mul_mat_vec_q_moe_small_k_launch<type, N>(vx, vy, ids, dst, ncols_x, nrows_x, \
+#define MMVQ_MOE_SMALL_K_LAUNCH(N) mul_mat_vec_q_moe_small_k_launch<type, N>(vx, vy, ids, x_scale, dst, ncols_x, nrows_x, \
             nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, stream)
         switch (mmvq_moe_small_k_n_iter(ncols_x)) {
             case 1:  MMVQ_MOE_SMALL_K_LAUNCH(1); break;
@@ -1264,7 +1274,7 @@ static bool mul_mat_vec_q_moe_small_k_try(
 #undef MMVQ_MOE_SMALL_K_LAUNCH
         return true;
     } else {
-        GGML_UNUSED_VARS(vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y,
+        GGML_UNUSED_VARS(vx, vy, ids, x_scale, dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y,
             stride_channel_dst, nchannels_dst, cc, stream);
         return false;
     }
@@ -1497,10 +1507,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
-            // this layout has none of the fusions
-            if (has_ids && !fusion.gate && !fusion.x_bias && !fusion.x_scale &&
-                    mul_mat_vec_q_moe_small_k_try<type>(vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x,
-                        stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, cc, stream)) {
+            // of the fusions this layout has only the scale
+            if (has_ids && !fusion.gate && !fusion.x_bias &&
+                    mul_mat_vec_q_moe_small_k_try<type>(vx, vy, ids, (const float *) fusion.x_scale, dst, ncols_x, nrows_x, nchannels_y_fd,
+                        stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, cc, stream)) {
                 break;
             }
 
@@ -1774,8 +1784,9 @@ void ggml_cuda_mul_mat_vec_q(
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
         GGML_ASSERT(  ids || dst->ne[1] == 1);
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
-        // non-negligible for some models such as gpt-oss-20b
-        GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
+        // non-negligible for some models such as gpt-oss-20b, and for the one-warp layout of MUL_MAT_ID, which has no other fusion
+        const bool one_warp = ids && ne2 == 1 && !fusion->gate && !fusion->x_bias && ggml_cuda_moe_vec_small_k_fits(src0->type, ne00, ne01, cc);
+        GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4 || one_warp);
 
         if (fusion->shared_up) {
             GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);
