@@ -308,6 +308,9 @@ struct common_speculative_impl {
 
     virtual bool need_embd_capture() const { return false; }
 
+    // whether draft() reads the prompt of its draft params
+    virtual bool need_prompt() const { return true; }
+
     virtual bool stage_test_ctx_feat(llama_seq_id, const float *, int64_t, int64_t, const int32_t *) { return false; }
 
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
@@ -2765,6 +2768,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    bool need_prompt() const override { return false; }
+
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
@@ -4591,8 +4596,8 @@ void common_speculative_draft(common_speculative * spec) {
                 }
 
                 if (!result.empty()) {
-                    SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
+                    SPC_DBG("called impl %s, pos0 = %d, call_count = %zu, gen = %zu\n",
+                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.pos0,
                             impl.get()->n_call_draft, result.size());
 
                     // remember which implementation was used
@@ -4747,6 +4752,20 @@ bool common_speculative_need_embd_capture(common_speculative * spec) {
 
     for (auto & impl : spec->impls) {
         if (impl->need_embd_capture()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool common_speculative_need_prompt(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->need_prompt()) {
             return true;
         }
     }

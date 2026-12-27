@@ -3843,7 +3843,12 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // copying the whole text for every draft is only needed if a drafter reads it
+                        // LLAMA_SPEC_PROMPT_SKIP_DISABLE=1: always copy
+                        static const bool always_copy = [] { const char * e = getenv("LLAMA_SPEC_PROMPT_SKIP_DISABLE"); return e && atoi(e) != 0; }();
+                        if (always_copy || common_speculative_need_prompt(spec.get())) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4942,7 +4947,14 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the copy is only read when a rollback has to restore the checkpoint, see use_ckpt_tgt below (n_rollback <= n_draft)
+                // LLAMA_SPEC_SMPL_SKIP_DISABLE=1: always copy
+                static const bool always_save = [] { const char * e = getenv("LLAMA_SPEC_SMPL_SKIP_DISABLE"); return e && atoi(e) != 0; }();
+                const bool may_restore =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                common_sampler_ptr smpl_save(always_save || may_restore ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -4997,6 +5009,7 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        GGML_ASSERT(smpl_save);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;

@@ -101,6 +101,9 @@ bool common_speculative_flush_lean(common_speculative * spec, const common_batch
 // per position rather than a single pre/post-norm embedding.
 bool common_speculative_need_embd_capture(common_speculative * spec);
 
+// true if any implementation reads common_speculative_draft_params::prompt, else the caller may leave it empty
+bool common_speculative_need_prompt(const common_speculative * spec);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
