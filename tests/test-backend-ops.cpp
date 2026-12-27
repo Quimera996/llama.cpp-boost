@@ -15555,6 +15555,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // One token and rows that do not fill the last block of 4. The result is a multiple of 128 bytes, so that the sentinel
+    // follows it without padding and shows a write past the last expert.
+    for (auto [type, k] : {std::make_pair(GGML_TYPE_IQ2_XXS, 2304), std::make_pair(GGML_TYPE_IQ4_NL, 1152)}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 32, 32, true, 29, 1, k));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 16, true, 30, 1, k));
+    }
+
     // Both experts receive every token
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
         for (int n : {64, 65}) {
