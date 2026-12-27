@@ -395,6 +395,7 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
+llama_build_and_test(test-cuda-graph-oom.cpp LINK ggml)
 
 llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
 llama_build_and_test(test-flash-attn-generic-hash.cpp LINK ggml)

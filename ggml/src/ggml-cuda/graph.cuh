@@ -42,10 +42,19 @@ struct ggml_cuda_graph_instance {
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
-        for (cudaGraphExec_t instance : instances) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
-        }
+        free_instances();
     }
+
+    void free_instances() {
+        for (cudaGraphExec_t instance : instances) {
+            // no handle: the device had no memory for it
+            if (instance != nullptr) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+            }
+        }
+        instances.clear();
+    }
+
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<ggml_cuda_graph_instance> instances;
     size_t num_nodes = 0;

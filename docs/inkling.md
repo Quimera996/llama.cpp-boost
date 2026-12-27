@@ -128,3 +128,12 @@ For one token the messages of all looped layers are one mix per pass, and on CUD
 | `LLAMA_MERGED_LOOP_MSG_DISABLE=1` | messages for every layer visit |
 | `LLAMA_DEPTH_MIX_REUSE_DISABLE=1` | the mixes of one token as those of a larger batch. Read at each graph build |
 | `GGML_CUDA_DISABLE_INKLING2_MIX_FUSION=1` | separate kernels, but the same graph |
+
+## When the card has no memory left for CUDA graphs
+
+A CUDA graph that does not fit in device memory no longer ends the program. The backend logs a warning, frees all captured graphs, runs the kernels without a graph (slower, the same results) and captures again after a pause.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `GGML_CUDA_GRAPH_RETRY_MS` | 60000 | the pause in milliseconds |
+| `GGML_CUDA_GRAPH_TEST_OOM=N` | 0 | for tests: every Nth step that can need memory for a CUDA graph fails. Use it with `GGML_CUDA_GRAPH_RETRY_MS=0` |

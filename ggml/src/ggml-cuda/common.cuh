@@ -1536,8 +1536,14 @@ struct ggml_backend_cuda_context {
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
+    int     n_graph_oom      = 0; // how often the device had no memory for a graph
+    int64_t graph_retry_time = 0; // no graph is captured before this time
+
     // defined in ggml-cuda.cu, which includes graph.cuh
     ggml_cuda_graph * cuda_graph(uint64_t graph_key, int64_t time_now = ggml_time_us());
+
+    // Free the executables of all graphs, they are captured again at their next use. Not during a capture
+    void free_graph_instances();
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
