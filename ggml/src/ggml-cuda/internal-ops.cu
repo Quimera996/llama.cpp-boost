@@ -3,6 +3,8 @@
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
+#include "ggml-cache-stage.h"
+
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -70,6 +72,9 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
 #define CUDA_CACHE_MAX_SMEM (32*1024)
 #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
+// GGML_CACHE_STAGE_BUDGET_US ends the waits of a staged copy. This many reads of the host memory (1 to 2 us each) end those of one kernel
+// if the timer of the device does not work
+#define CUDA_CACHE_STAGE_MAX_POLLS 800000
 
 static_assert(CUDA_CACHE_FILL_STREAMS + 2 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
 
@@ -224,9 +229,33 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
     return score < 0 ? -1 : s;
 }
 
+// ask the host for the copied experts in dst[n_ids, 2*n_ids), in this order, and return the ticket of the request
+// the last ticket is in the host memory, which only the assign ops write: it is read only when there is something to ask for
+static __device__ uint32_t cache_stage_request(ggml_cache_stage * stage, const int32_t * dst, const int n_ids, const int il) {
+    uint32_t ticket = *(const volatile uint32_t *) &stage->ticket + 1;
+    ticket = ticket == 0 ? 1 : ticket;
+    // the host may still serve the request that failed, the copy gives up at once
+    if (*(const volatile uint32_t *) &stage->failed != 0) {
+        return ticket;
+    }
+    int n = 0;
+    for (int i = 0; i < n_ids; ++i) {
+        if (dst[n_ids + i] >= 0) {
+            stage->experts[n++] = dst[n_ids + i];
+        }
+    }
+    stage->layer  = il;
+    stage->n_rows = n;
+    // the host reads the request after its ticket
+    __threadfence_system();
+    *(volatile uint32_t *) &stage->ticket = ticket;
+    __threadfence_system();
+    return ticket;
+}
+
 // one block, the list updates are serial
 static __global__ void cache_assign(
-        const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
+        const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, ggml_cache_stage * stage, const cache_state st,
         const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
@@ -395,6 +424,11 @@ static __global__ void cache_assign(
     }
     __syncthreads();
 
+    // before the rest of the result, so that the host starts early
+    if (stage != nullptr && threadIdx.x == 0) {
+        dst[4*n_ids] = n_miss > n_host ? (int32_t) cache_stage_request(stage, dst, n_ids, il) : 0;
+    }
+
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int32_t e      = s_ids[i];
         const int32_t s      = s_slot[e];
@@ -405,6 +439,8 @@ static __global__ void cache_assign(
         dst[3*n_ids + i] = copied ? s : -1;
         if (carry != nullptr) {
             dst[4*n_ids + i] = host ? e : -1;
+        } else if (stage != nullptr && i > 0) {
+            dst[4*n_ids + i] = 0;
         }
     }
 
@@ -449,10 +485,35 @@ static __global__ void cache_book(const cache_state st, const int il) {
 // with a share, dst is [n_used*n_tokens, 5]: once all the slots are in use, the share of the misses with the lowest CRF is left to the host.
 // such an expert is not cached: its slot is one of the n_zero slots after the cached ones, which no other expert of its tokens has (a miss
 // that gets none is copied), it is -1 in the two planes after it, and the last plane has the expert, -1 for the others
+// with a stage (dst is [n_used*n_tokens, 5] and there is no carry), the address of a ggml_cache_stage is in the params 5 and 6 (int64):
+// the op asks the host for the copied experts, in the order of the second plane, and the first element of the last plane is the ticket
+// of the request, 0 if nothing is copied. The other elements are 0
 // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
 // which must run before the next assign on the same state
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
     return (2*op->src[3]->ne[0] + 4*ggml_nelements(op->src[0]))*sizeof(int32_t);
+}
+
+// true if the device reads and writes the host memory at its host address
+static bool ggml_cuda_internal_host_mapped(const void * ptr) {
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeHost && attr.devicePointer == ptr;
+}
+
+// the i-th param of an op as an address
+static void * ggml_cuda_internal_param_address(const ggml_tensor * op, const int i) {
+    int64_t addr;
+    memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + i], sizeof(addr));
+    return (void *) (intptr_t) addr;
+}
+
+// an assign with a stage has the plane of the ticket and no carry
+static bool cache_assign_staged(const ggml_tensor * op) {
+    return op->ne[1] == 5 && op->src[7] == nullptr;
 }
 
 static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
@@ -473,8 +534,17 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
         }
     }
 
+    const bool staged = cache_assign_staged(op);
+    if (staged) {
+        // a graph that is only measured has no host memory
+        const void * stage = ggml_cuda_internal_param_address(op, 5);
+        if (std::min<int64_t>(n_ids, st.n_expert) > GGML_CACHE_STAGE_MAX_ROWS || (stage != nullptr && !ggml_cuda_internal_host_mapped(stage))) {
+            return false;
+        }
+    }
+
     return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
-        op->ne[0] == n_ids && op->ne[1] == (carry != nullptr ? 5 : 4) && n_ids > 0 &&
+        op->ne[0] == n_ids && op->ne[1] == (carry != nullptr || staged ? 5 : 4) && n_ids > 0 &&
         std::min<int64_t>(n_ids, st.n_expert) <= std::min(st.n_slots, st.n_log) &&
         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
 }
@@ -486,9 +556,15 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
+    ggml_cache_stage * stage = nullptr;
+    if (cache_assign_staged(dst)) {
+        stage = (ggml_cache_stage *) ggml_cuda_internal_param_address(dst, 5);
+        GGML_ASSERT(stage != nullptr);
+    }
+
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
-        (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
+        (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, stage, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
         (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
 }
@@ -550,16 +626,6 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     int64_t addr;
     memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
     return (const char *) (intptr_t) addr;
-}
-
-// true if the device reads and writes the host memory at its host address
-static bool ggml_cuda_internal_host_mapped(const void * ptr) {
-    cudaPointerAttributes attr;
-    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    return attr.type == cudaMemoryTypeHost && attr.devicePointer == ptr;
 }
 
 static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
@@ -633,6 +699,207 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 }
+
+// not with HGGC: the time limit needs %globaltimer (see sleep.cu)
+#if !defined(GGML_USE_HGGC)
+#define GGML_CUDA_INTERNAL_CACHE_STAGED
+
+// the banks of a staged copy, and where a staging row has their experts
+struct cache_stage_banks {
+    char  * dst[GGML_CACHE_STAGE_MAX_BANKS];
+    int64_t size[GGML_CACHE_STAGE_MAX_BANKS];
+    int64_t offs[GGML_CACHE_STAGE_MAX_BANKS];
+    int     n;
+};
+
+static __device__ uint64_t cache_stage_time_us() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); // ns
+    return t/1000;
+}
+
+// the time of a kernel that waits, counted from its first wait
+struct cache_stage_timer {
+    uint64_t t_start = 0; // 0 before the first wait
+    uint64_t spent   = 0; // by the kernels before this one in the graph
+    int      n_polls = 0;
+};
+
+static __device__ uint64_t cache_stage_spent(const cache_stage_timer & timer) {
+    return timer.spent + (cache_stage_time_us() - timer.t_start);
+}
+
+// wait until the first n pieces of a request are in the staging rows, returns the number of pieces that are,
+// 0 if the budget of the graph is used up, also by another kernel
+static __device__ uint32_t cache_stage_wait(ggml_cache_stage * stage, cache_stage_timer & timer, const uint32_t ticket, const uint32_t n) {
+    if (timer.t_start == 0) {
+        timer.t_start = cache_stage_time_us();
+        timer.spent   = *(const volatile uint32_t *) &stage->spent_us;
+    }
+    for (int i = 0; ; ++i) {
+        const uint64_t done = *(const volatile uint64_t *) &stage->done;
+        if ((uint32_t) (done >> 32) == ticket && (uint32_t) done >= n) {
+            return (uint32_t) done;
+        }
+        // after a request that failed, the ones after it do not wait
+        if (i % 64 == 0 && *(const volatile uint32_t *) &stage->failed != 0) {
+            return 0;
+        }
+        if (cache_stage_spent(timer) >= GGML_CACHE_STAGE_BUDGET_US || ++timer.n_polls >= CUDA_CACHE_STAGE_MAX_POLLS) {
+            break;
+        }
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+        __nanosleep(100);
+#endif
+    }
+    *(volatile uint32_t *) &stage->failed = ticket;
+    __threadfence_system();
+    return 0;
+}
+
+// the host writes the rows while the kernel runs: they are read through a plain pointer after a fence, never through a restrict one,
+// which the compiler may read with non-coherent loads or ahead of the wait
+static __global__ void cache_fill_staged(
+        const int32_t * fills, ggml_cache_stage * stage, const char * rows, const cache_stage_banks banks, const int n, const int64_t stride) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const uint32_t ticket = (uint32_t) fills[4*n];
+    if (ticket == 0) {
+        return;
+    }
+
+    __shared__ bool s_ok;
+
+    const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t di = (int64_t) gridDim.x*blockDim.x;
+
+    cache_stage_timer timer; // of thread 0
+    uint32_t n_done  = 0;    // of thread 0
+    uint32_t i_piece = 0;
+    int64_t  i_row   = 0;
+    for (int k = 0; k < n; ++k) {
+        if (fills[n + k] < 0) {
+            continue;
+        }
+        for (int b = 0; b < banks.n; ++b) {
+            i_piece++;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                if (n_done < i_piece) {
+                    n_done = cache_stage_wait(stage, timer, ticket, i_piece);
+                    // the rows are read after done
+                    __threadfence_system();
+                }
+                s_ok = n_done >= i_piece;
+            }
+            __syncthreads();
+            if (!s_ok) {
+                return;
+            }
+            __threadfence_system();
+
+            // the parts of a staging row are aligned, the rows of a bank may not be
+            const int64_t size  = banks.size[b];
+            const char *  s     = rows + i_row*stride + banks.offs[b];
+            char *        d     = banks.dst[b] + fills[k]*size;
+            const int64_t n_vec = ((uintptr_t) d & 15) == 0 ? size/16 : 0;
+
+            const int4 * s4 = (const int4 *) s;
+            int4       * d4 = (int4 *) d;
+            int64_t i = i0;
+            // several loads in flight
+            for (; i + 3*di < n_vec; i += 4*di) {
+                const int4 a0 = s4[i + 0*di];
+                const int4 a1 = s4[i + 1*di];
+                const int4 a2 = s4[i + 2*di];
+                const int4 a3 = s4[i + 3*di];
+                d4[i + 0*di] = a0;
+                d4[i + 1*di] = a1;
+                d4[i + 2*di] = a2;
+                d4[i + 3*di] = a3;
+            }
+            for (; i < n_vec; i += di) {
+                d4[i] = s4[i];
+            }
+            for (int64_t j = 16*n_vec + i0; j < size; j += di) {
+                d[j] = s[j];
+            }
+        }
+        i_row++;
+    }
+
+    // for the kernels after this one in the graph
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *(volatile uint32_t *) &stage->spent_us = (uint32_t) cache_stage_spent(timer);
+        __threadfence_system();
+    }
+}
+
+// ggml_internal_cache_fill_staged: copy the experts that an assign with a stage asked for to all the banks of a layer
+// args: the result of the assign, then up to GGML_CACHE_STAGE_MAX_BANKS tensors of any type, the rows are the slices of dimension 2
+// params: address of the staging rows (int64), bytes between two of them, unused, unused, address of the ggml_cache_stage (int64)
+// the result is the result of the assign, in place: a node that reads the copied rows takes their rows from it, so that it follows the copy
+// if the copies of the graph take longer than GGML_CACHE_STAGE_BUDGET_US, nothing more is copied and ggml_cache_stage::failed is set
+static int ggml_cuda_internal_cache_fill_staged_banks(const ggml_tensor * op, cache_stage_banks & banks) {
+    int64_t offs = 0;
+    banks.n = 0;
+    for (int j = 1; j < GGML_MAX_SRC && op->src[j] != nullptr; ++j) {
+        const ggml_tensor * bank = op->src[j];
+        if (banks.n == GGML_CACHE_STAGE_MAX_BANKS || !ggml_is_contiguous(bank)) {
+            return -1;
+        }
+        banks.dst [banks.n] = (char *) bank->data;
+        banks.size[banks.n] = bank->nb[2];
+        banks.offs[banks.n] = offs;
+        offs += GGML_PAD((int64_t) bank->nb[2], GGML_CACHE_STAGE_ALIGN);
+        banks.n++;
+    }
+    return banks.n > 0 && offs <= op->op_params[GGML_INTERNAL_OP_PARAMS + 2] ? 0 : -1;
+}
+
+static bool ggml_cuda_internal_cache_fill_staged_supported(const ggml_tensor * op) {
+    const ggml_tensor * assign = op->src[0];
+    cache_stage_banks banks;
+    if (assign == nullptr || assign->type != GGML_TYPE_I32 || !ggml_is_contiguous(assign) || assign->ne[1] != 5 ||
+            ggml_cuda_internal_cache_fill_staged_banks(op, banks) != 0 || op->op_params[GGML_INTERNAL_OP_PARAMS + 2] % GGML_CACHE_STAGE_ALIGN != 0) {
+        return false;
+    }
+
+    // a graph that is only measured has no host memory
+    const void * rows  = ggml_cuda_internal_param_address(op, 0);
+    const void * stage = ggml_cuda_internal_param_address(op, 5);
+    return (rows == nullptr && stage == nullptr) ||
+        ((uintptr_t) rows % GGML_CACHE_STAGE_ALIGN == 0 && ggml_cuda_internal_host_mapped(rows) && ggml_cuda_internal_host_mapped(stage));
+}
+
+// on the stream of the graph: it is almost always empty, and the matmuls after it read all the experts of the layer
+static void ggml_cuda_internal_cache_fill_staged(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+
+    // a copy to the rows of an open copy runs after it
+    bool join = false;
+    for (const ggml_tensor * open : as.fills) {
+        for (int j = 1; j < GGML_MAX_SRC && dst->src[j] != nullptr; ++j) {
+            join = join || cache_overlap(open->src[1], dst->src[j]);
+        }
+    }
+    if (join) {
+        cache_join_fills(ctx);
+    }
+
+    cache_stage_banks banks;
+    GGML_ASSERT(ggml_cuda_internal_cache_fill_staged_banks(dst, banks) == 0);
+    const char       * rows  = (const char *)       ggml_cuda_internal_param_address(dst, 0);
+    ggml_cache_stage * stage = (ggml_cache_stage *) ggml_cuda_internal_param_address(dst, 5);
+    GGML_ASSERT(rows != nullptr && stage != nullptr);
+
+    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+    ggml_cuda_kernel_launch(cache_fill_staged, launch_params,
+        (const int32_t *) dst->data, stage, rows, banks, (int) dst->ne[0], (int64_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2]);
+}
+
+#endif // !defined(GGML_USE_HGGC)
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
 // the CRF and the promotion of the hits, then the misses again so that the lists end as if the hits were promoted first, the clock, the counters
@@ -1329,6 +1596,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+#ifdef GGML_CUDA_INTERNAL_CACHE_STAGED
+    { "ggml_internal_cache_fill_staged", ggml_cuda_internal_cache_fill_staged_supported, ggml_cuda_internal_cache_fill_staged },
+#endif
     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif

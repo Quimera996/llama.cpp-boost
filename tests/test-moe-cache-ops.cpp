@@ -1,6 +1,7 @@
 // MoE cache internal ops and compute buffer borrowing, against a reference on the host
-// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call and ggml_internal_host_add
-// (see ggml-cuda/internal-ops.cu)
+// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_fill_staged, ggml_internal_cache_book, ggml_internal_host_call
+// and ggml_internal_host_add (see ggml-cuda/internal-ops.cu)
+// and the thread that serves the staged copies (see llama-moe-stage.h), also without a device
 
 #include "common.h"
 #include "ggml.h"
@@ -9,6 +10,7 @@
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-moe-stage.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +22,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 enum test_result {
@@ -689,6 +692,493 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
     return ok ? TEST_OK : TEST_FAIL;
 }
 
+// the CUDA backend has the staged ops: they must not be off without a word
+static test_result staged_not_supported(ggml_backend_dev_t dev, std::string & err) {
+    if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+        err = "the staged lookups are off on a CUDA device";
+        return TEST_FAIL;
+    }
+    return TEST_NOT_SUPPORTED;
+}
+
+// a graph of lookups with experts in pageable memory: ggml_internal_cache_assign asks the thread of a llama_moe_stage for the missing experts,
+// ggml_internal_cache_fill_staged waits for them, then the rows of the selected experts are read. The layers are used in turn
+struct staged_graph {
+    static constexpr int n_class = 8;
+    static constexpr int n_decay = 16;
+
+    // the rows of the banks have different sizes, the first one is not a multiple of 16 bytes, the second one is large
+    static constexpr int64_t ne_banks[3][2] = { { 3, 5 }, { 128, 60 }, { 16, 3 } };
+
+    static size_t row_nelements(int b) {
+        return ne_banks[b][0]*ne_banks[b][1];
+    }
+
+    struct round {
+        int il;
+        ggml_tensor * ids;
+        ggml_tensor * slots;
+        ggml_tensor * fill;
+        std::vector<ggml_tensor *> rows;
+    };
+
+    int n_expert;
+    int n_layer;
+    int n_slots;
+    int n_ids;
+    int n_banks;
+
+    cache_ref ref;
+    std::vector<std::vector<float>> experts; // [n_layer*n_banks] in pageable memory
+    std::vector<std::vector<float>> ref_banks;
+
+    ggml_context_ptr ctx_ptr = make_context(256);
+    ggml_cgraph    * gf      = nullptr;
+    ggml_tensor    * map      = nullptr;
+    ggml_tensor    * lru      = nullptr;
+    ggml_tensor    * crf      = nullptr;
+    ggml_tensor    * last_use = nullptr;
+    ggml_tensor    * clock    = nullptr;
+    std::vector<ggml_tensor *> banks;
+    std::vector<round> rounds;
+
+    host_memory host;
+    ggml_backend_buffer_ptr buf;
+    std::unique_ptr<llama_moe_stage> stage;
+
+    staged_graph(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks) :
+            n_expert(n_expert), n_layer(n_layer), n_slots(n_slots), n_ids(n_used*n_tokens), n_banks(n_banks),
+            ref(n_expert, n_layer, n_slots, n_class, n_decay, std::min(n_used*n_tokens, n_expert)) {}
+
+    // false if the device does not support the ops, or the memory
+    bool init(ggml_backend_t backend, ggml_backend_dev_t dev, int n_used, int n_rounds) {
+        ggml_context * ctx = ctx_ptr.get();
+        const int n_log = std::min(n_ids, n_expert);
+
+        map      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
+        lru      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ref.lru.size());
+        crf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
+        last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
+        clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
+        ggml_tensor * decay = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_decay + n_class);
+
+        // pageable memory of the host with the experts of each layer and bank
+        std::vector<llama_moe_stage::layer> layers(n_layer);
+        experts.resize(n_layer*n_banks);
+        size_t stride = 0;
+        for (int b = 0; b < n_banks; b++) {
+            const size_t n_row = row_nelements(b);
+            banks.push_back(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne_banks[b][0], ne_banks[b][1], n_slots));
+            ref_banks.emplace_back(n_row*n_slots, -1.0f);
+            for (int il = 0; il < n_layer; il++) {
+                std::vector<float> & w = experts[il*n_banks + b];
+                w.resize(n_row*n_expert);
+                for (size_t i = 0; i < w.size(); i++) {
+                    w[i] = (float) (i + 1000*il) + 0.25f*b;
+                }
+                layers[il].banks.push_back({ (const uint8_t *) w.data(), n_row*sizeof(float), stride });
+                layers[il].n_expert = n_expert;
+            }
+            stride += llama_moe_stage::row_part(n_row*sizeof(float));
+        }
+
+        const auto set_param_address = [](ggml_tensor * op, int i, const void * ptr) {
+            const int64_t addr = (intptr_t) ptr;
+            memcpy(&op->op_params[GGML_INTERNAL_OP_PARAMS + i], &addr, sizeof(addr));
+        };
+
+        gf = ggml_new_graph(ctx);
+        ggml_tensor * lru_last = lru;
+        for (int r = 0; r < n_rounds; r++) {
+            round rd;
+            rd.il  = r % n_layer;
+            rd.ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_ids/n_used);
+
+            ggml_tensor * args[] = { rd.ids, map, lru_last, crf, last_use, clock, decay };
+            rd.slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, 5, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+            rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
+            rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+            rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+            set_param_address(rd.slots, 5, nullptr);
+
+            rd.fill = ggml_custom_inplace(ctx, rd.slots, banks.data(), n_banks, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill_staged"));
+            set_param_address(rd.fill, 0, nullptr);
+            rd.fill->op_params[GGML_INTERNAL_OP_PARAMS + 2] = (int32_t) stride;
+            set_param_address(rd.fill, 5, nullptr);
+            ggml_build_forward_expand(gf, rd.fill);
+
+            ggml_tensor * book_args[] = { rd.slots, crf, last_use, clock, decay };
+            lru_last = ggml_custom_inplace(ctx, lru_last, book_args, 5, nullptr, 1, const_cast<char *>("ggml_internal_cache_book"));
+            lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
+            lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+            lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+            ggml_build_forward_expand(gf, lru_last);
+
+            for (int b = 0; b < n_banks; b++) {
+                rd.rows.push_back(ggml_get_rows(ctx, ggml_reshape_2d(ctx, banks[b], row_nelements(b), n_slots), ggml_view_1d(ctx, rd.fill, n_ids, 0)));
+                ggml_build_forward_expand(gf, rd.rows.back());
+            }
+            rounds.push_back(rd);
+        }
+
+        if (!supported(backend, gf)) {
+            return false;
+        }
+
+        uint8_t * base = host.alloc(dev, llama_moe_stage::buffer_size(stride, n_log));
+        stage = std::make_unique<llama_moe_stage>(base, stride, n_log, layers);
+        for (round & rd : rounds) {
+            set_param_address(rd.slots, 5, stage->get_stage());
+            set_param_address(rd.fill,  0, stage->get_rows());
+            set_param_address(rd.fill,  5, stage->get_stage());
+        }
+        // false if the device cannot read and write the memory
+        if (!supported(backend, gf)) {
+            return false;
+        }
+
+        buf.reset(ggml_backend_alloc_ctx_tensors(ctx, backend));
+        GGML_ASSERT(buf);
+
+        set_tensor(decay,    ref.decay);
+        set_tensor(map,      ref.map);
+        set_tensor(lru,      ref.lru);
+        set_tensor(crf,      ref.crf);
+        set_tensor(last_use, ref.last_use);
+        set_tensor(clock,    ref.clock);
+        for (int b = 0; b < n_banks; b++) {
+            set_tensor(banks[b], ref_banks[b]);
+        }
+        return true;
+    }
+};
+
+// the state, the slots and the rows of staged_graph against the reference
+// each layer is looked up twice per graph and with the same experts both times: with few slots, the experts of a layer are evicted by
+// the others and copied again within the graph
+static test_result test_staged(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks) {
+    const int n_rounds = 2*n_layer;
+    const int n_runs   = 6;
+    const int n_ids    = n_used*n_tokens;
+
+    staged_graph g(n_expert, n_layer, n_slots, n_used, n_tokens, n_banks);
+    if (!g.init(backend, dev, n_used, n_rounds)) {
+        return staged_not_supported(dev, err);
+    }
+    cache_ref       & ref   = g.ref;
+    llama_moe_stage & stage = *g.stage;
+
+    // run again also as a captured graph. Runs 3 and 4 select the experts of run 2: with enough slots nothing is copied, and the thread is
+    // asleep before run 4
+    std::default_random_engine rng(n_expert + n_slots + n_ids);
+    std::vector<std::vector<int32_t>> ids(n_layer);
+    int32_t n_ticket  = 0;
+    int64_t n_staged  = 0;
+    int     n_none    = 0; // lookups without a copy
+    int     n_again   = 0; // experts copied twice in a graph
+    bool ok = true;
+    for (int run = 0; run < n_runs && ok; run++) {
+        for (int il = 0; il < n_layer && run != 3 && run != 4; il++) {
+            ids[il].clear();
+            for (int it = 0; it < n_tokens; it++) {
+                std::vector<int32_t> token;
+                while ((int) token.size() < n_used) {
+                    const int32_t e = std::min(rng() % n_expert, rng() % n_expert);
+                    if (std::find(token.begin(), token.end(), e) == token.end()) {
+                        token.push_back(e);
+                    }
+                }
+                ids[il].insert(ids[il].end(), token.begin(), token.end());
+            }
+        }
+        for (const auto & rd : g.rounds) {
+            set_tensor(rd.ids, ids[rd.il]);
+        }
+        if (run == 4) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        // the thread is slower than the device in the odd runs, by up to 40 ms per lookup
+        stage.set_delay_us(run % 2 == 1 ? 200 : 0);
+
+        stage.begin();
+        GGML_ASSERT(ggml_backend_graph_compute(backend, g.gf) == GGML_STATUS_SUCCESS);
+        stage.end();
+        if (stage.failed()) {
+            err = "run " + std::to_string(run) + ": the experts did not get to the device in time";
+            return TEST_FAIL;
+        }
+
+        std::vector<uint8_t> copied(n_layer*n_expert, 0);
+        for (int r = 0; r < n_rounds && ok; r++) {
+            const auto & rd = g.rounds[r];
+            const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
+
+            std::vector<int32_t> slots = ref.assign(rd.il, ids[rd.il], n_tokens);
+            int n_copy = 0;
+            for (int i = 0; i < n_ids; i++) {
+                const int32_t e = slots[n_ids + i];
+                if (e < 0) {
+                    continue;
+                }
+                n_copy++;
+                n_again += copied[rd.il*n_expert + e]++;
+                for (int b = 0; b < n_banks; b++) {
+                    const size_t  n_row = staged_graph::row_nelements(b);
+                    const float * row   = g.experts[rd.il*n_banks + b].data() + e*n_row;
+                    std::copy(row, row + n_row, g.ref_banks[b].begin() + slots[i]*n_row);
+                }
+            }
+            n_none   += n_copy == 0;
+            n_staged += n_copy;
+            slots.resize(5*n_ids, 0);
+            slots[4*n_ids] = n_copy > 0 ? ++n_ticket : 0;
+            ref.book(rd.il);
+
+            ok = ok && check(err, at + "slots", rd.slots, slots);
+            for (int b = 0; b < n_banks; b++) {
+                const size_t n_row = staged_graph::row_nelements(b);
+                std::vector<float> rows;
+                for (int32_t e : ids[rd.il]) {
+                    const float * row = g.experts[rd.il*n_banks + b].data() + e*n_row;
+                    rows.insert(rows.end(), row, row + n_row);
+                }
+                ok = ok && check(err, at + "rows of the selected experts in bank " + std::to_string(b), rd.rows[b], rows);
+            }
+        }
+
+        const std::string at = "run " + std::to_string(run) + ": ";
+        ok = ok && check(err, at + "map",      g.map,      ref.map);
+        ok = ok && check(err, at + "lru",      g.lru,      ref.lru);
+        ok = ok && check(err, at + "crf",      g.crf,      ref.crf);
+        ok = ok && check(err, at + "last_use", g.last_use, ref.last_use);
+        ok = ok && check(err, at + "clock",    g.clock,    ref.clock);
+        for (int b = 0; b < n_banks; b++) {
+            ok = ok && check(err, at + "bank " + std::to_string(b), g.banks[b], g.ref_banks[b]);
+        }
+    }
+    if (!ok) {
+        return TEST_FAIL;
+    }
+    if ((int64_t) stage.get_stats().n_experts != n_staged) {
+        err = "the thread copied " + std::to_string(stage.get_stats().n_experts) + " experts instead of " + std::to_string(n_staged);
+        return TEST_FAIL;
+    }
+    // the cases are chosen to have one of the two
+    if (n_none == 0 && n_again == 0) {
+        err = "no lookup without a copy and no expert copied twice in a graph";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
+// the copies of a graph take long: they share GGML_CACHE_STAGE_BUDGET_US, whatever the number of pieces, lookups and kernels
+// n_miss experts of each of n_layer layers are copied, 3 pieces each, and each piece takes delay_ms
+static test_result test_staged_slow(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_layer, int n_miss, int delay_ms) {
+    const int n_banks   = 3;
+    const int n_expert  = 4*n_miss;
+    const int budget_ms = GGML_CACHE_STAGE_BUDGET_US/1000;
+    const int total_ms  = n_layer*n_miss*n_banks*delay_ms;
+
+    staged_graph g(n_expert, n_layer, n_layer*n_miss, n_miss, 1, n_banks);
+    if (!g.init(backend, dev, n_miss, n_layer)) {
+        return staged_not_supported(dev, err);
+    }
+
+    // the slow run is the third one, a replay of a captured graph. Every run selects other experts
+    for (int run = 0; run < 3; run++) {
+        std::vector<int32_t> ids(n_miss);
+        for (int i = 0; i < n_miss; i++) {
+            ids[i] = run*n_miss + i;
+        }
+        for (const auto & rd : g.rounds) {
+            set_tensor(rd.ids, ids);
+        }
+        g.stage->set_delay_us(run == 2 ? delay_ms*1000 : 0);
+        g.stage->begin();
+        const auto t0 = std::chrono::steady_clock::now();
+        GGML_ASSERT(ggml_backend_graph_compute(backend, g.gf) == GGML_STATUS_SUCCESS);
+        const int t_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        g.stage->end();
+
+        const bool gives_up = run == 2 && total_ms > budget_ms;
+        if (run == 2) {
+            printf("  staged, slow: %d lookups of %d experts, %d ms per piece, %d ms in total: the graph took %d ms, %s\n",
+                n_layer, n_miss, delay_ms, total_ms, t_ms, g.stage->failed() ? "the device gave up" : "served");
+        }
+        if (g.stage->failed() != gives_up) {
+            err = "run " + std::to_string(run) + (gives_up ? ": the device did not give up" : ": the device gave up");
+            return TEST_FAIL;
+        }
+        // Windows resets the device after 2 s
+        if (t_ms > budget_ms + 400 || (gives_up && t_ms < budget_ms/2)) {
+            err = "the graph took " + std::to_string(t_ms) + " ms, the budget is " + std::to_string(budget_ms) + " ms";
+            return TEST_FAIL;
+        }
+        if (gives_up) {
+            break;
+        }
+        for (const auto & rd : g.rounds) {
+            for (int b = 0; b < n_banks; b++) {
+                const size_t n_row = staged_graph::row_nelements(b);
+                const float * first = g.experts[rd.il*n_banks + b].data() + ids[0]*n_row;
+                if (!check(err, "run " + std::to_string(run) + ": rows of layer " + std::to_string(rd.il), rd.rows[b], std::vector<float>(first, first + n_miss*n_row))) {
+                    return TEST_FAIL;
+                }
+            }
+        }
+        const int64_t busy_ms = g.stage->take_busy_us()/1000;
+        if (run == 2 && busy_ms < total_ms) {
+            err = "the thread reports " + std::to_string(busy_ms) + " ms";
+            return TEST_FAIL;
+        }
+    }
+    return TEST_OK;
+}
+
+// the thread of a llama_moe_stage, with this thread in the place of the device
+static test_result test_stage_thread(std::string & err) {
+    const int     n_layer  = 3;
+    const int     n_expert = 40;
+    const int     n_rows   = 16;
+    const size_t  sizes[]  = { 100, 70000, 4096 };
+
+    std::vector<std::vector<uint8_t>>   data;
+    std::vector<llama_moe_stage::layer> layers(n_layer + 1); // the last one has no experts
+    size_t stride = 0;
+    std::default_random_engine rng(7);
+    for (size_t size : sizes) {
+        for (int il = 0; il < n_layer; il++) {
+            std::vector<uint8_t> & w = data.emplace_back(size*n_expert);
+            for (uint8_t & x : w) {
+                x = (uint8_t) rng();
+            }
+            layers[il].banks.push_back({ w.data(), size, stride });
+            layers[il].n_expert = n_expert;
+        }
+        stride += llama_moe_stage::row_part(size);
+    }
+
+    std::vector<uint8_t> mem(llama_moe_stage::buffer_size(stride, n_rows) + 64);
+    void * base = (void *) GGML_PAD((uintptr_t) mem.data(), 64);
+
+    // as cache_stage_request and cache_stage_wait do
+    const auto request = [&](ggml_cache_stage * st, int il, const std::vector<int32_t> & experts) {
+        const uint32_t t = st->ticket + 1;
+        std::copy(experts.begin(), experts.end(), st->experts);
+        st->layer  = il;
+        st->n_rows = (int32_t) experts.size();
+        ((std::atomic<uint32_t> *) &st->ticket)->store(t);
+        return t;
+    };
+    const auto n_done = [&](const ggml_cache_stage * st, uint32_t t) {
+        const uint64_t done = ((const std::atomic<uint64_t> *) &st->done)->load();
+        return (uint32_t) (done >> 32) == t ? (uint32_t) done : 0;
+    };
+    const auto check_piece = [&](const uint8_t * rows, int il, int32_t e, int k, int b) {
+        const auto & bank = layers[il].banks[b];
+        return memcmp(rows + k*stride + bank.offs, bank.data + e*bank.size, bank.size) == 0;
+    };
+    const auto pick = [&](int n) {
+        std::vector<int32_t> res(n);
+        for (int32_t & e : res) {
+            e = (int32_t) (rng() % n_expert);
+        }
+        return res;
+    };
+
+    {
+        llama_moe_stage stage(base, stride, n_rows, layers);
+        ggml_cache_stage * st = stage.get_stage();
+        for (int i = 0; i < 300; i++) {
+            const int  il      = rng() % n_layer;
+            const auto experts = pick(1 + rng() % n_rows);
+
+            // awake, after a short pause, asleep, and with the polls far apart
+            if (i % 100 == 99) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            stage.begin();
+            if (i == 150) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            }
+            const uint32_t t = request(st, il, experts);
+            // each piece is there when it is announced, before the others are
+            for (uint32_t n = 0; n < experts.size()*std::size(sizes); n++) {
+                const auto t0 = std::chrono::steady_clock::now();
+                while (n_done(st, t) <= n) {
+                    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) {
+                        err = "request " + std::to_string(i) + " is not served";
+                        return TEST_FAIL;
+                    }
+                }
+                const int k = n / std::size(sizes);
+                if (!check_piece(stage.get_rows(), il, experts[k], k, n % std::size(sizes))) {
+                    err = "request " + std::to_string(i) + ": wrong data in piece " + std::to_string(n);
+                    return TEST_FAIL;
+                }
+            }
+            stage.end();
+        }
+        if (stage.failed()) {
+            err = "failed without a failure";
+            return TEST_FAIL;
+        }
+        st->failed = 5;
+        if (!stage.failed()) {
+            err = "the failure of the device is not seen";
+            return TEST_FAIL;
+        }
+    }
+
+    // the device gives up during a request: the thread leaves it
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            llama_moe_stage stage(base, stride, n_rows, layers);
+            stage.set_delay_us(10*1000*1000);
+            stage.begin();
+            request(stage.get_stage(), 0, pick(n_rows));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            ((std::atomic<uint32_t> *) &stage.get_stage()->failed)->store(1);
+        }
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
+            err = "the thread did not leave the request that failed";
+            return TEST_FAIL;
+        }
+    }
+
+    // stopped with an open request, which is served before the thread ends, and stopped in its sleep
+    for (int i = 0; i < 50; i++) {
+        const auto experts = pick(n_rows);
+        uint32_t t = 0;
+        {
+            llama_moe_stage stage(base, stride, n_rows, layers);
+            stage.begin();
+            if (i % 5 == 4) {
+                stage.end();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } else {
+                t = request(stage.get_stage(), i % n_layer, experts);
+            }
+        }
+        const ggml_cache_stage * st = (const ggml_cache_stage *) base;
+        if (t != 0 && n_done(st, t) != experts.size()*std::size(sizes)) {
+            err = "a request was open when the thread ended";
+            return TEST_FAIL;
+        }
+        for (size_t k = 0; t != 0 && k < experts.size(); k++) {
+            for (size_t b = 0; b < std::size(sizes); b++) {
+                if (!check_piece((const uint8_t *) base + GGML_CACHE_STAGE_ROWS_OFFSET, i % n_layer, experts[k], (int) k, (int) b)) {
+                    err = "wrong data in the last request";
+                    return TEST_FAIL;
+                }
+            }
+        }
+    }
+    return TEST_OK;
+}
+
 // a call of test_host: the function gets the arguments in the host memory and leaves rows after them
 struct host_call {
     uint8_t * host    = nullptr;
@@ -1073,6 +1563,21 @@ static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, 
     } };
 }
 
+static test_case staged_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks) {
+    const std::string name = "staged: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
+        ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) + ", n_banks=" + std::to_string(n_banks);
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+        return test_staged(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks);
+    } };
+}
+
+static test_case staged_slow_case(int n_layer, int n_miss, int delay_ms) {
+    const std::string name = "staged, slow: n_layer=" + std::to_string(n_layer) + ", n_miss=" + std::to_string(n_miss) + ", delay_ms=" + std::to_string(delay_ms);
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+        return test_staged_slow(backend, dev, err, n_layer, n_miss, delay_ms);
+    } };
+}
+
 static test_case host_case(int n_per_row, int n_rows, bool use_rows) {
     const std::string name = "host call: n_per_row=" + std::to_string(n_per_row) + ", n_rows=" + std::to_string(n_rows) + ", rows=" + std::to_string(use_rows);
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
@@ -1134,6 +1639,21 @@ int main(void) {
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
 
+        // experts in pageable memory
+        staged_case(16, 3, 12, 4, 1, 3),  // the layers evict each other within a graph
+        staged_case(16, 2, 4,  4, 1, 1),  // every lookup replaces all the experts
+        staged_case(64, 5, 30, 8, 1, 3),
+        staged_case(16, 2, 32, 4, 1, 2),  // room for all the experts
+        staged_case(64, 3, 70, 8, 8, 3),
+        staged_case(8,  2, 8,  4, 4, 2),  // more ids than slots
+
+        // the budget of the staged copies of a graph is 800 ms
+        staged_slow_case(1, 8, 20),   // 480 ms in one kernel
+        staged_slow_case(4, 4, 10),   // 480 ms in four kernels
+        staged_slow_case(1, 8, 50),   // no piece is slow, but one kernel has 1200 ms of them
+        staged_slow_case(6, 4, 25),   // no kernel is slow, but the graph has 1800 ms of them
+        staged_slow_case(2, 1, 5000), // the host does not come
+
         host_case(64,   8,  true),
         host_case(301,  5,  true),
         host_case(2048, 16, true),
@@ -1142,6 +1662,12 @@ int main(void) {
 
     int n_ok   = 0;
     int n_fail = 0;
+    {
+        std::string err;
+        const bool ok = test_stage_thread(err) == TEST_OK;
+        printf("stage thread: %s\n", ok ? "OK" : ("FAIL\n    " + err).c_str());
+        (ok ? n_ok : n_fail)++;
+    }
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
