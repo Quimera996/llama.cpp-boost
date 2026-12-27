@@ -470,6 +470,7 @@ Each of these brings back the older behaviour when set to `1`. They are read onc
 | `LLAMA_SPEC_SMPL_SKIP_DISABLE` | The server copies the sampler for every verified draft, also if no checkpoint can be restored | yes |
 | `LLAMA_SPEC_REJECTION_EOG_DISABLE` | With `--spec-draft-sampling probabilistic`, draft tokens after an accepted end-of-generation token are accepted too and stay in the context | the answer yes, the context of the next request no |
 | `LLAMA_SERVER_CKPT_KEEP_DISABLE` | After a context checkpoint is restored, the server copies the same state into a new checkpoint instead of keeping the restored one | yes |
+| `LLAMA_TOKENIZE_KNOWN_TEXTS_DISABLE` | Each request tokenizes its whole text. Without it, the tokens of the last 4 texts of 4 KiB to 16 MiB are kept, and a growing chat is only tokenized from the last special token that it shares with an earlier text. Only for BPE vocabularies whose special tokens cannot overlap (all Qwen models) | yes |
 
 ## Statistics
 Each speculative decoding implementation prints statistics.

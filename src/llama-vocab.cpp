@@ -8,6 +8,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cfloat>
@@ -18,7 +19,9 @@
 #include <deque>
 #include <forward_list>
 #include <limits>
+#include <list>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <unordered_map>
@@ -2131,6 +2134,32 @@ struct llama_vocab::impl {
     std::vector<token_data>                      id_to_token;
 
     std::vector<llama_token> cache_special_tokens;
+
+    // The tokens of the last long texts. A chat grows at its end: the next request has the same tokens up to a special token
+    // in the common start of the texts, only the rest is tokenized.
+    struct known_text {
+        std::string text;
+        bool        add_special = false;
+        std::vector<llama_token> tokens; // without EOS
+        std::vector<std::pair<size_t, size_t>> borders; // of each special token: its position in the text, the number of tokens before it
+    };
+
+    static constexpr size_t KNOWN_TEXTS_MAX     = 4; // chats that take turns
+    static constexpr size_t KNOWN_TEXT_SIZE_MIN = 4096;
+    static constexpr size_t KNOWN_TEXT_SIZE_MAX = 16*1024*1024;
+
+    bool known_texts_ok = false; // see init_known_texts()
+
+    mutable std::mutex            known_texts_mutex;
+    mutable std::list<known_text> known_texts; // the last used first
+    mutable size_t                known_texts_reused = 0; // bytes, for tests
+
+    void init_known_texts();
+
+    // Takes the start of a known text that has the same tokens in raw_text, up to a special token. Empty if there is none.
+    known_text known_text_take(const std::string & raw_text, bool add_special) const;
+    void       known_text_put(known_text && known) const;
+
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
@@ -3475,6 +3504,36 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             }
         }
     }
+
+    init_known_texts();
+}
+
+// The tokens before a special token do not depend on the text from there on if
+// - the text between two special tokens is tokenized by itself (BPE), and no special token strips the spaces around it
+// - two special tokens never overlap: the first byte of a special token is at no other place of any special token.
+//   Whether a special token starts at a position, and which one, then depends only on the bytes from there on, at most as many
+//   as the longest special token has.
+void llama_vocab::impl::init_known_texts() {
+    if (type != LLAMA_VOCAB_TYPE_BPE || tokenizer_model == "hybriddna" || tokenizer_model == "whitespace" || cache_special_tokens.empty()) {
+        return;
+    }
+
+    std::array<bool, 256> is_first = {};
+    for (const llama_token id : cache_special_tokens) {
+        const auto & data = id_to_token[id];
+        if (data.text.empty() || (data.attr & (LLAMA_TOKEN_ATTR_LSTRIP | LLAMA_TOKEN_ATTR_RSTRIP))) {
+            return;
+        }
+        is_first[(uint8_t) data.text[0]] = true;
+    }
+    for (const llama_token id : cache_special_tokens) {
+        const auto & text = id_to_token[id].text;
+        if (std::any_of(text.begin() + 1, text.end(), [&](char c) { return is_first[(uint8_t) c]; })) {
+            return;
+        }
+    }
+
+    known_texts_ok = true;
 }
 
 enum llama_vocab_type llama_vocab::impl::get_type() const {
@@ -3761,6 +3820,83 @@ static std::string llama_decode_text(const std::string & text) {
     return decoded_text;
 }
 
+// length of the common start
+static size_t common_prefix(const std::string & a, const std::string & b) {
+    const size_t n = std::min(a.size(), b.size());
+
+    size_t i = 0;
+    for (constexpr size_t n_block = 4096; i + n_block <= n && memcmp(a.data() + i, b.data() + i, n_block) == 0; ) {
+        i += n_block;
+    }
+    while (i < n && a[i] == b[i]) {
+        ++i;
+    }
+
+    return i;
+}
+
+llama_vocab::impl::known_text llama_vocab::impl::known_text_take(const std::string & raw_text, bool add_special) const {
+    const size_t n_special_max = id_to_token[cache_special_tokens.front()].text.size(); // they are sorted by length
+
+    known_text res;
+    res.add_special = add_special;
+
+    std::lock_guard<std::mutex> lock(known_texts_mutex);
+
+    auto   best   = known_texts.end();
+    size_t i_best = 0; // border
+    size_t start  = 0;
+    for (auto it = known_texts.begin(); it != known_texts.end(); ++it) {
+        if (it->add_special != add_special) {
+            continue;
+        }
+        // the last special token that lies in the common start with all bytes that decide about it
+        const size_t n_common = common_prefix(it->text, raw_text);
+        const auto border = std::partition_point(it->borders.begin(), it->borders.end(), [&](const std::pair<size_t, size_t> & b) {
+            return b.first + n_special_max <= n_common;
+        });
+        if (border != it->borders.begin() && std::prev(border)->first > start) {
+            best   = it;
+            i_best = std::prev(border) - it->borders.begin();
+            start  = std::prev(border)->first;
+        }
+    }
+    if (best == known_texts.end()) {
+        return res;
+    }
+
+    const size_t n_tokens = best->borders[i_best].second;
+    if (start >= best->text.size()/2) {
+        // most likely the same chat, the new text replaces the old one
+        res = std::move(*best);
+        known_texts.erase(best);
+        res.text.resize(start);
+        res.tokens.resize(n_tokens);
+        res.borders.resize(i_best);
+    } else {
+        res.text.assign(best->text, 0, start);
+        res.tokens.assign(best->tokens.begin(), best->tokens.begin() + n_tokens);
+        res.borders.assign(best->borders.begin(), best->borders.begin() + i_best);
+    }
+    known_texts_reused += start;
+
+    return res;
+}
+
+void llama_vocab::impl::known_text_put(known_text && known) const {
+    std::lock_guard<std::mutex> lock(known_texts_mutex);
+
+    known_texts.push_front(std::move(known));
+    if (known_texts.size() > KNOWN_TEXTS_MAX) {
+        known_texts.pop_back();
+    }
+}
+
+static bool known_texts_disabled() {
+    const char * env = getenv("LLAMA_TOKENIZE_KNOWN_TEXTS_DISABLE");
+    return env != nullptr && atoi(env) != 0;
+}
+
 std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
@@ -3770,8 +3906,16 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
     std::vector<llama_token> output;
     std::forward_list<fragment_buffer_variant> fragment_buffer;
 
+    const bool use_known = known_texts_ok && parse_special && !known_texts_disabled() &&
+        raw_text.size() >= KNOWN_TEXT_SIZE_MIN && raw_text.size() <= KNOWN_TEXT_SIZE_MAX;
+    known_text known;
+    if (use_known) {
+        known = known_text_take(raw_text, add_special);
+    }
+
     if (!raw_text.empty()) {
-        fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
+        const size_t start = known.text.size();
+        fragment_buffer.emplace_front(raw_text, start, raw_text.length() - start);
         tokenizer_st_partition(fragment_buffer, parse_special);
     }
 
@@ -3843,7 +3987,10 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                     session = std::make_unique<llm_tokenizer_bpe_session>(vocab, *tok_bpe);
                 }
 
-                if (add_special) {
+                size_t pos = known.text.size(); // of the fragment, special tokens strip no spaces when it is used
+                if (pos > 0) {
+                    output = known.tokens;
+                } else if (add_special) {
                     session->append_bos(output);
                 }
                 for (const auto & fragment : fragment_buffer) {
@@ -3865,9 +4012,20 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
                         session->tokenize(text, output);
+                        pos += fragment.length;
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
+                        if (use_known) {
+                            known.borders.emplace_back(pos, output.size());
+                        }
                         session->append(fragment.token, output);
+                        pos += id_to_token[fragment.token].text.size();
                     }
+                }
+
+                if (use_known) {
+                    known.text.append(raw_text, known.text.size(), std::string::npos);
+                    known.tokens.insert(known.tokens.end(), output.begin() + known.tokens.size(), output.end());
+                    known_text_put(std::move(known));
                 }
 
                 if (add_special) {
@@ -4595,6 +4753,11 @@ std::vector<std::string> llama_vocab::get_bpe_merges() const {
 
 std::vector<char> llama_vocab::get_precompiled_charsmap() const {
     return pimpl->precompiled_charsmap;
+}
+
+size_t llama_vocab::tokenize_reused() const {
+    std::lock_guard<std::mutex> lock(pimpl->known_texts_mutex);
+    return pimpl->known_texts_reused;
 }
 
 int32_t llama_vocab::tokenize(

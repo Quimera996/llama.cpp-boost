@@ -191,6 +191,9 @@ struct llama_vocab {
                          bool   add_special,
                          bool   parse_special = false) const;
 
+    // bytes of text whose tokens were known from earlier texts so far, for tests
+    size_t tokenize_reused() const;
+
     // does not write null-terminator to buf
     int32_t token_to_piece(
                   llama_token   token,
