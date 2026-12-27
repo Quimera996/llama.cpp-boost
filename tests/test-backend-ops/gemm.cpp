@@ -1,10 +1,17 @@
 #include "common.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <utility>
 
+// as ggml_cuda_env_flag
+static bool env_flag(const char * name) {
+    const char * env = getenv(name);
+    return env != nullptr && atoi(env) != 0;
+}
 
 // The persistent SYCL weight reorder installs on the first small-batch mul_mat; a
 // later >8-column mul_mat on the same weight goes through the fused-dequant GEMM /
@@ -621,6 +628,233 @@ struct test_mul_mat_id : public test_case {
 
     void reinit_perf_iter(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats, skip);
+    }
+};
+
+// Perf only: the experts of N_LAYERS layers at one token, each layer with other experts, and one small ADD per layer.
+// Repeating the last op of the graph would not time a fused gate, up and SwiGLU at all, and a repeated MUL_MAT_ID reads the same
+// experts from the L2 cache. The time and the FLOPS per run are for all the layers.
+struct test_mul_mat_id_layers : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+
+    static constexpr int N_LAYERS = 16;
+
+    const ggml_type type_a;
+    const bool    swiglu;
+    const int     n_mats;
+    const int     n_used;
+    const int64_t m;
+    const int64_t k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_LAYERS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, swiglu, n_mats, n_used, m, k);
+    }
+
+    bool perf_repeat_op() override { return false; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * k * n_used * (swiglu ? 2 : 1) * N_LAYERS;
+    }
+
+    test_mul_mat_id_layers(ggml_type type_a, bool swiglu, int n_mats, int n_used, int64_t m, int64_t k)
+        : type_a(type_a), swiglu(swiglu), n_mats(n_mats), n_used(n_used), m(m), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * gs = swiglu ? ggml_new_tensor_3d(ctx, type_a, k, m, n_mats) : nullptr;
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, swiglu ? 1 : n_used, 1);
+
+        ggml_tensor * out = nullptr;
+        for (int il = 0; il < N_LAYERS; il++) {
+            ggml_tensor * ids = ggml_view_2d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1), n_used, 1, n_mats*sizeof(int32_t), 0);
+            ggml_tensor * cur;
+            if (swiglu) {
+                ggml_tensor * gate = ggml_mul_mat_id(ctx, gs, x, ids);
+                cur = ggml_swiglu_split(ctx, gate, ggml_mul_mat_id(ctx, as, x, ids));
+            } else {
+                cur = ggml_mul_mat_id(ctx, as, x, ids);
+            }
+            out = out ? ggml_add(ctx, out, cur) : cur;
+        }
+        return out;
+    }
+
+    // a few random experts, repeated: quantizing all of them takes minutes, and only their places in memory matter for the caches
+    void initialize_tensors(ggml_context * ctx) override {
+        constexpr int n_random = 4;
+        std::default_random_engine rng(1234);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == type_a) {
+                std::vector<float> data(k*m*n_random);
+                for (float & v : data) {
+                    v = dist(rng);
+                }
+                const std::vector<float> imatrix(k, 1.0f);
+                std::vector<uint8_t> dataq(n_random*t->nb[2]);
+                ggml_quantize_chunk(type_a, data.data(), dataq.data(), 0, m*n_random, k, imatrix.data());
+                for (int i = 0; i < n_mats; i++) {
+                    ggml_backend_tensor_set(t, dataq.data() + (i % n_random)*t->nb[2], i*t->nb[2], t->nb[2]);
+                }
+            } else if (t->type == GGML_TYPE_F32 && t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_mul_mat_id_ids(ctx, n_mats);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_mul_mat_id_ids(ctx, n_mats);
+    }
+};
+
+// MUL_MAT_ID for one token, alone or as gate and up of a SwiGLU, minus the same with a MUL_MAT for each used expert. The CUDA
+// backend has more than one layout for the former (mul_mat_vec_q_moe_small_k) and they must agree with the MUL_MAT kernel bit
+// for bit, so there every difference must be 0. The first expert is skipped (negative id) if skip is set.
+struct test_mul_mat_id_layout : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+
+    const ggml_type type_a;
+    const bool    swiglu;
+    const int     n_mats;
+    const int     n_used;
+    const int64_t m;
+    const int64_t k;
+    const bool    skip;
+
+    // CUDA only: counts the launches of the one-warp layout
+    typedef uint64_t (*launches_t)(ggml_backend_dev_t dev, int * cc);
+    launches_t         launches_fn = nullptr;
+    ggml_backend_dev_t dev         = nullptr;
+    int                cc          = 0;
+    uint64_t           n_launches  = 0;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_LAYOUT";
+    }
+
+    // the condition in mul_mat_vec_q_moe_small_k_try for compute capability 8.9
+    bool expect_one_warp() const {
+        // without fusion gate and up are two matmuls like down
+        const bool fused = swiglu && !env_flag("GGML_CUDA_DISABLE_FUSION");
+        return !env_flag("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") &&
+            (type_a == GGML_TYPE_IQ2_XXS || type_a == GGML_TYPE_IQ2_XS || type_a == GGML_TYPE_IQ2_S || (type_a == GGML_TYPE_IQ3_XXS && !fused)) &&
+            (fused ? k <= 2048 && m % 16 == 0 : k <= 512 && m % 32 == 0);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // the largest difference on the tested backend
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_UNUSED(b);
+        double res = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (!std::isfinite(a[i])) {
+                return INFINITY;
+            }
+            res = std::max(res, std::fabs((double) a[i]));
+        }
+        if (launches_fn) {
+            const bool one_warp = launches_fn(dev, &cc) != n_launches;
+            printf("[%s layout] ", one_warp ? "one-warp" : "table");
+            if (cc == 890 && one_warp != expect_one_warp()) {
+                printf("expected the %s layout ", one_warp ? "table" : "one-warp");
+                return INFINITY;
+            }
+        } else if (dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+            printf("no launch counter ");
+            return INFINITY;
+        }
+        return res;
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        // other backends may round differently in their kernels for the two ops
+        return strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 ? 0.0 : 5e-1;
+    }
+
+    test_mul_mat_id_layout(ggml_type type_a, bool swiglu, int n_mats, int n_used, int64_t m, int64_t k, bool skip = false)
+        : type_a(type_a), swiglu(swiglu), n_mats(n_mats), n_used(n_used), m(m), k(k), skip(skip) {
+        GGML_ASSERT(n_used <= n_mats);
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, swiglu, n_mats, n_used, m, k, skip);
+    }
+
+    // not in order, the last matrix first
+    int32_t expert(int i) const {
+        return n_mats - 1 - i;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * gs = swiglu ? ggml_new_tensor_3d(ctx, type_a, k, m, n_mats) : nullptr;
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+        ggml_set_name(ids, "ids");
+        // one input for all experts before a SwiGLU, one each after it
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, swiglu ? 1 : n_used, 1);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * res;
+        if (swiglu) {
+            ggml_tensor * gate = ggml_mul_mat_id(ctx, gs, x, ids);
+            res = ggml_swiglu_split(ctx, gate, ggml_mul_mat_id(ctx, as, x, ids));
+        } else {
+            res = ggml_mul_mat_id(ctx, as, x, ids);
+        }
+
+        ggml_tensor * ref = nullptr;
+        for (int i = 0; i < n_used; i++) {
+            ggml_tensor * x_i = ggml_view_2d(ctx, x, k, 1, x->nb[1], (swiglu ? 0 : i)*x->nb[1]);
+            const auto mul_expert = [&](ggml_tensor * a) {
+                return ggml_mul_mat(ctx, ggml_view_2d(ctx, a, k, m, a->nb[1], expert(i)*a->nb[2]), x_i);
+            };
+            ggml_tensor * cur;
+            if (swiglu) {
+                ggml_tensor * gate = mul_expert(gs);
+                cur = ggml_swiglu_split(ctx, gate, mul_expert(as));
+            } else {
+                cur = mul_expert(as);
+            }
+            if (skip && i == 0) {
+                cur = ggml_scale(ctx, cur, 0.0f);
+            }
+            ref = ref ? ggml_concat(ctx, ref, cur, 1) : cur;
+        }
+
+        ggml_tensor * out = ggml_sub(ctx, res, ref);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(n_used);
+                for (int i = 0; i < n_used; i++) {
+                    data[i] = skip && i == 0 ? -1 : expert(i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, n_used*sizeof(int32_t));
+            } else if (!ggml_is_view_op(t->op)) {
+                init_tensor_uniform(t);
+            }
+        }
+        dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ggml_get_first_tensor(ctx)->buffer));
+        launches_fn = dev ? (launches_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+            "ggml_backend_cuda_moe_vec_small_k_launches") : nullptr;
+        if (launches_fn) {
+            n_launches = launches_fn(dev, &cc);
+        }
     }
 };
 
@@ -1768,6 +2002,26 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // Experts of Qwen4 35B-A3B at one token (down, the fused gate and up are in fusion.cpp)
+    for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 2048, 1, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 2048, 1, 512, 0, false, true));
+        // The same against MUL_MAT. The one-warp layout takes K up to 512 for down, up to 2048 for gate and up, and whole blocks
+        // of 32 and 16 rows: 40 rows fall back.
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_layout(type, false, 10, 8, 2048,  512, skip));
+            test_cases.emplace_back(new test_mul_mat_id_layout(type, true,  10, 8,  512, 2048, skip));
+        }
+        for (int64_t m : {40, 64}) {
+            for (int64_t k : {256, 512, 768}) {
+                test_cases.emplace_back(new test_mul_mat_id_layout(type, false, 5, 3, m, k));
+            }
+            for (int64_t k : {512, 1024, 1280, 2048, 2304}) {
+                test_cases.emplace_back(new test_mul_mat_id_layout(type, true, 5, 3, m, k));
+            }
+        }
+    }
+
     // Both experts receive every token
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
         for (int n : {64, 65}) {
@@ -2131,6 +2385,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // experts of Qwen4 35B-A3B at one token: gate and up with their SwiGLU, then down
+    for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        test_cases.emplace_back(new test_mul_mat_id_layers(type, true, 512, 8, 512, 2048));
+    }
+    for (ggml_type type : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
+        test_cases.emplace_back(new test_mul_mat_id_layers(type, false, 512, 8, 2048, 512));
+    }
+
     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
     for (int64_t n : {3072, 3072*512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read

@@ -328,6 +328,15 @@ For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with co
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.
 
+### Kernels and Fusions
+
+These environment variables turn off kernels and fusions, e.g. to compare speed and results. `1` turns them off, `0` is the same as unset. The variables of the MoE cache are in [moe-cache.md](moe-cache.md#environment-variables).
+
+| Variable | Turns off |
+|---|---|
+| `GGML_CUDA_DISABLE_FUSION` | all fusions |
+| `GGML_CUDA_DISABLE_MOE_VEC_SMALL_K` | the kernel for the expert matrices of one token with short rows (2 and 3 bit types, compute capability 8.9) |
+
 ### Peer Access
 
 The environment variable `GGML_CUDA_P2P` can be set to enable peer-to-peer access between multiple GPUs, allowing them to transfer data directly rather than to go through system memory.

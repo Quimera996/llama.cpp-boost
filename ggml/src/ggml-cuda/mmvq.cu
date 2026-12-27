@@ -1364,6 +1364,199 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// MUL_MAT_ID at one token and small K: every warp computes its own rows.
+// In mul_mat_vec_q the 128 threads of a block split a row in chunks of 32 weights, so with K = 2048 64 threads have work and
+// with K = 512 only 16. Here a row is spread over `lanes` lanes and lane l takes the chunks l, lanes + l, ... that thread l of
+// warps 0, 1, ... has there. It adds them in the order in which warp 0 adds the warps' partial sums, before the same reduction:
+// every row is the same bit for bit, without idle warps, shared memory and the barrier.
+// Gate, up and SwiGLU in one: up to 64 chunks (K = 2048), 32 lanes with two chunks each. A single matmul: up to 16 chunks
+// (K = 512), 16 lanes with one, and two groups of rows in a warp; the reduction over 32 lanes only added zeros from the other half.
+// Same idea as ggml-org/llama.cpp #34747 (MIT, one warp per row) and mul_mat_vec_q_ink1w of TernaryNet's llama.cpp fork (MIT,
+// several rows per warp and the order of the sums).
+// Grid: (nrows_x / mmvq_moe_small_k_rows_per_block(swiglu), nchannels_dst), whole blocks only.
+#define MMVQ_MOE_SMALL_K_NWARPS 4
+#define MMVQ_MOE_SMALL_K_ROWS   4 // per group of lanes
+
+static constexpr __host__ __device__ int mmvq_moe_small_k_lanes(const bool swiglu) {
+    return swiglu ? 32 : 16;
+}
+
+static constexpr __host__ __device__ int mmvq_moe_small_k_rows_per_block(const bool swiglu) {
+    return MMVQ_MOE_SMALL_K_NWARPS*WARP_SIZE / mmvq_moe_small_k_lanes(swiglu) * MMVQ_MOE_SMALL_K_ROWS;
+}
+
+// the sums of MMVQ_MOE_SMALL_K_ROWS rows of x with y, for lane i in row i
+template <ggml_type type, bool swiglu>
+static __device__ __forceinline__ void mmvq_moe_small_k_sum(
+        const void * __restrict__ x, const block_q8_1 * __restrict__ y, const int kbx_offset, const int stride_row_x,
+        const int blocks_per_row_x, const int lane, float (&sum)[MMVQ_MOE_SMALL_K_ROWS]) {
+    constexpr int qk    = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi    = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr   = get_vdr_mmvq(type);
+    constexpr int lanes = mmvq_moe_small_k_lanes(swiglu);
+    constexpr int rows  = MMVQ_MOE_SMALL_K_ROWS;
+
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        sum[i] = 0.0f;
+    }
+
+#pragma unroll
+    for (int iter = 0; iter < (swiglu ? 2 : 1); ++iter) {
+        const int chunk = iter*lanes + lane;
+        const int kbx   = chunk / (qi/vdr);
+        if (kbx < blocks_per_row_x) {
+            const int kby = kbx * (qk/QK8_1);
+            const int kqs = vdr * (chunk % (qi/vdr));
+#pragma unroll
+            for (int i = 0; i < rows; ++i) {
+                // not +=: the product must be rounded before the sum, as it is where the partial sums go through shared memory
+                sum[i] = __fadd_rn(sum[i], vec_dot_q_cuda(x, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs));
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        sum[i] = warp_reduce_sum<lanes>(sum[i]);
+    }
+}
+
+// swiglu: x is the up projection, times the SiLU of the gate projection
+template <ggml_type type, bool swiglu>
+__launch_bounds__(MMVQ_MOE_SMALL_K_NWARPS*WARP_SIZE, 1)
+static __global__ void mul_mat_vec_q_moe_small_k(
+        const void * vx_ptr, const void * vgate_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+    const void    * GGML_CUDA_RESTRICT vx    = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vgate = vgate_ptr;
+    const void    * GGML_CUDA_RESTRICT vy    = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids   = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst   = dst_ptr;
+
+    constexpr int lanes = mmvq_moe_small_k_lanes(swiglu);
+    constexpr int rows  = MMVQ_MOE_SMALL_K_ROWS;
+
+    const int      tid              = WARP_SIZE*threadIdx.y + threadIdx.x;
+    const int      lane             = tid % lanes;
+    const int      row0             = rows*(blockIdx.x*(MMVQ_MOE_SMALL_K_NWARPS*WARP_SIZE/lanes) + tid/lanes);
+    const int      blocks_per_row_x = ncols_x / ggml_cuda_type_traits<type>::qk;
+    const uint32_t channel_dst      = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    const int32_t id = ids[channel_dst];
+    dst += channel_dst*stride_channel_dst + row0;
+
+    if (id < 0) {
+        // a negative id skips the expert, its rows of the result are zero
+        if (lane < rows) {
+            dst[lane] = 0.0f;
+        }
+        return;
+    }
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + fastmodulo(channel_dst, nchannels_y)*stride_channel_y;
+    const int kbx_offset = id*stride_channel_x + row0*stride_row_x;
+
+    float sum[rows];
+    mmvq_moe_small_k_sum<type, swiglu>(vx, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum);
+
+    [[maybe_unused]] float sum_gate[rows];
+    if constexpr (swiglu) {
+        mmvq_moe_small_k_sum<type, swiglu>(vgate, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum_gate);
+    }
+
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        if (lane == i) {
+            float result = sum[i];
+            if constexpr (swiglu) {
+                result *= ggml_cuda_op_silu_single(sum_gate[i]);
+            }
+            dst[i] = result;
+        }
+    }
+
+    if constexpr (!swiglu) {
+        GGML_UNUSED(vgate);
+    }
+}
+
+static thread_local uint64_t mmvq_moe_small_k_launches = 0;
+
+uint64_t ggml_cuda_moe_vec_small_k_launches() {
+    return mmvq_moe_small_k_launches;
+}
+
+template <ggml_type type, bool swiglu>
+static bool mul_mat_vec_q_moe_small_k_launch(
+        const void * vx, const void * vgate, const void * vy, const int32_t * ids, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const int nchannels_dst, cudaStream_t stream) {
+    constexpr int rows_per_block = mmvq_moe_small_k_rows_per_block(swiglu);
+    if (nrows_x % rows_per_block != 0) {
+        return false;
+    }
+    mmvq_moe_small_k_launches++;
+
+    const dim3 block_nums(nrows_x / rows_per_block, nchannels_dst);
+    const dim3 block_dims(WARP_SIZE, MMVQ_MOE_SMALL_K_NWARPS);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_small_k<type, swiglu>, launch_params,
+        vx, vgate, vy, ids, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
+    return true;
+}
+
+// Launches mul_mat_vec_q_moe_small_k if it covers this MUL_MAT_ID: gate, up and SwiGLU in one with K up to 2048, or one
+// matmul (down) with K up to 512. Only for the types and the compute capability it was measured on: no gate and up of IQ3_XXS.
+// GGML_CUDA_DISABLE_MOE_VEC_SMALL_K keeps mul_mat_vec_q.
+template <ggml_type type>
+static bool mul_mat_vec_q_moe_small_k_try(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion, void * dst,
+        const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const int nchannels_dst, const int cc, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS) {
+        static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K");
+        if (disabled || cc != GGML_CUDA_CC_ADA_LOVELACE || type_dst != GGML_TYPE_F32) {
+            return false;
+        }
+
+        const bool swiglu = fusion.gate != nullptr && fusion.glu_op == GGML_GLU_OP_SWIGLU;
+        if (fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale || fusion.shared_up || (fusion.gate && !swiglu)) {
+            return false;
+        }
+
+        constexpr int chunks_per_block = ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type);
+        const int nchunks = ncols_x / ggml_cuda_type_traits<type>::qk * chunks_per_block;
+        if (nchunks > (swiglu ? 64 : 16)) {
+            return false;
+        }
+
+        const auto launch = [&](auto swiglu_tag) {
+            return mul_mat_vec_q_moe_small_k_launch<type, decltype(swiglu_tag)::value>(
+                vx, fusion.gate, vy, ids, (float *) dst, ncols_x, nrows_x, nchannels_y, stride_row_x,
+                stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, stream);
+        };
+        if (swiglu) {
+            if constexpr (type != GGML_TYPE_IQ3_XXS) {
+                return launch(std::true_type{});
+            } else {
+                return false;
+            }
+        }
+        return launch(std::false_type{});
+    } else {
+        GGML_UNUSED_VARS(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_channel_x,
+            stride_channel_y, stride_channel_dst, nchannels_dst, cc, stream);
+        return false;
+    }
+}
+
 // The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
 static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
@@ -1468,6 +1661,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+        return;
+    }
+
+    if (has_ids && table_id == MMVQ_PARAMETERS_GENERIC &&
+            mul_mat_vec_q_moe_small_k_try<type>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x,
+                stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, cc, stream)) {
         return;
     }
 

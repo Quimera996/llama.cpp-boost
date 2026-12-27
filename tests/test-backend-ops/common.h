@@ -375,6 +375,10 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+
+    // perf mode: repeat the last op of the graph, otherwise time the whole graph once per run
+    virtual bool perf_repeat_op() { return true; }
+
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
         GGML_UNUSED(backend);

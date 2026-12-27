@@ -89,6 +89,9 @@ struct ggml_cuda_device_info {
 
 const ggml_cuda_device_info & ggml_cuda_info();
 
+// true if the environment variable is set to a number other than 0
+bool ggml_cuda_env_flag(const char * name);
+
 bool ggml_cuda_pool_debug_enabled();
 
 struct ggml_cuda_pool {
