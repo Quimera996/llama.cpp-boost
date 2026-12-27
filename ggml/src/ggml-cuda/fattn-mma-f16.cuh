@@ -381,7 +381,7 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 // K/V read straight from a quantized cache. The tile loader dequantizes into the F16 shared tile, so there is no
 // F16 copy of the whole cache in the compute buffer (n_ctx*D*n_head_kv*2 bytes for K and again for V, reserved
 // for the worst case at graph allocation) and no full-cache conversion pass per micro-batch. cp.async cannot
-// dequantize, so these variants always run the single-stage register loader.
+// dequantize, so these variants run the single-stage register loader or load the raw bytes ahead (preload_q below).
 static constexpr __host__ __device__ bool ggml_cuda_fattn_mma_kv_native(const ggml_type type_KV) {
     return type_KV == GGML_TYPE_Q4_0 || type_KV == GGML_TYPE_Q8_0;
 }
@@ -393,6 +393,18 @@ static __host__ int ggml_cuda_fattn_mma_get_nstages_kv(const int DKQ, const int 
 static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages_kv(
         const int DKQ, const int DV, const int ncols1, const int ncols2, const bool use_sparse, const ggml_type type_KV) {
     return type_KV == GGML_TYPE_F16 ? ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) : 0;
+}
+
+// preload_q: cp.async loads the raw q4_0 bytes of the next K and V tile into shared memory while the tensor cores work on the
+// current one, and the tile loader dequantizes from there. For the kernels with 128 threads, where the raw tiles fit into the
+// shared memory the block has anyway: with the same number of blocks per SM the results have the same bits.
+static constexpr __host__ __device__ bool ggml_cuda_fattn_mma_may_preload_q(
+        const int DKQ, const int DV, const int ncols1, const int ncols2, const ggml_type type_KV) {
+    return type_KV == GGML_TYPE_Q4_0 && DKQ == 256 && DV == 256 && ncols2 >= 2 && ncols1*ncols2 >= 32;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_fattn_mma_q4_0_row_size(const int D) {
+    return D/32 * 18; // blocks of 32 weights in 18 bytes
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -542,12 +554,35 @@ static __device__ __forceinline__ void flash_attn_ext_f16_store_q8_0_block(
     }
 }
 
+// preload_q: request the raw bytes of nbatch_fa rows of D q4_0 weights with cp.async, they arrive in tile_raw without gaps between the rows.
+template<int D, int nwarps, int nbatch_fa>
+static __device__ __forceinline__ void flash_attn_ext_f16_preload_tile_q4_0(
+        const char * const __restrict__ KV, char * const __restrict__ tile_raw, const int stride_KV) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int row_size  = ggml_cuda_fattn_mma_q4_0_row_size(D);
+    static_assert(row_size % 16 == 0, "rows must be whole cp.async chunks");
+    constexpr int chunks_per_row = row_size/16;
+    constexpr int ntotal         = nbatch_fa*chunks_per_row;
+
+    const unsigned int tile_raw_32 = ggml_cuda_cvta_generic_to_shared(tile_raw);
+
+#pragma unroll
+    for (int t0 = 0; t0 < ntotal; t0 += nwarps*warp_size) {
+        const int t = t0 + threadIdx.y*warp_size + threadIdx.x;
+        if (t >= ntotal) {
+            break;
+        }
+        cp_async_cg_16<64>(tile_raw_32 + t*16, KV + int64_t(t/chunks_per_row)*stride_KV + (t%chunks_per_row)*16);
+    }
+}
+
 // Loads a [nbatch_fa x ne] tile of a q4_0 / q8_0 K or V cache and dequantizes it into the F16 shared tile, in the
 // same (possibly swizzled) layout the F16 loader produces. KV points at byte 0 of tile row 0, e0 / ne are the element
 // offset and count within a row (multiples of 64), stride_KV is the row stride in bytes. Each thread handles two
 // adjacent blocks (64 weights): a q4_0 pair is 36 bytes and a q8_0 pair 68 bytes, both 4-byte aligned at even block
 // offsets, so the pair is read as aligned 32-bit words and the odd block's bytes are realigned with byte permutes.
-template<ggml_type type_KV, int stride_tile, int nwarps, int nbatch_fa, bool oob_check>
+// With preload_q KV points at the raw tile in shared memory.
+template<ggml_type type_KV, int stride_tile, int nwarps, int nbatch_fa, bool oob_check, bool preload_q = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
         const int e0, const int ne, const int stride_KV, const int i_sup) {
@@ -577,7 +612,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
             uint32_t w[nwords];
 #pragma unroll
             for (int k = 0; k < nwords; ++k) {
-                w[k] = __ldg(src + k);
+                w[k] = preload_q ? src[k] : __ldg(src + k);
             }
 
             if constexpr (type_KV == GGML_TYPE_Q4_0) {
@@ -701,7 +736,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
-    ggml_type type_KV>
+    ggml_type type_KV, bool preload_q>
 static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -749,6 +784,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     static_assert(type_KV == GGML_TYPE_F16 || ((2*nbatch_K2) % 64 == 0 && (2*nbatch_V2) % 64 == 0 && !V_is_K_view && !use_sparse),
         "quantized K/V loading needs whole block pairs per pass");
 
+    // preload_q: the raw K tile and then the raw V tile are behind the mask
+    constexpr int raw_row_size = ggml_cuda_fattn_mma_q4_0_row_size(DKQ);
+    char * tile_raw_K = (char *) (tile_mask + ncols1*(nbatch_fa + 8));
+    [[maybe_unused]] char * tile_raw_V = tile_raw_K + nbatch_fa*raw_row_size;
+
     const int k_VKQ_0 = kb0 * nbatch_fa;
 #if defined(TURING_MMA_AVAILABLE)
     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
@@ -758,15 +798,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     T_C_KQ KQ_C[nbatch_fa/(np*T_C_KQ::J)];
 #endif // defined(TURING_MMA_AVAILABLE)
 
-    if constexpr (nstages > 1) {
+    if constexpr (nstages > 1 || preload_q) {
         static_assert(!oob_check, "OOB check incompatible with multi-stage pipeline");
         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
         static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi stage loading");
         constexpr bool use_cp_async = true;
         cp_async_wait_all();
         __syncthreads();
-        flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-            (V_h2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, nullptr);
+        if constexpr (preload_q) {
+            static_assert(DKQ == DV && nbatch_V2 == DV/2, "batching not implemented for preloading");
+            flash_attn_ext_f16_preload_tile_q4_0<DV, nwarps, nbatch_fa>
+                ((const char *) V_h2 + int64_t(k_VKQ_0)*stride_V, tile_raw_V, stride_V);
+        } else {
+            flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                (V_h2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, nullptr);
+        }
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
@@ -791,6 +837,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
+            } else if constexpr (preload_q) {
+                flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_K, nwarps, nbatch_fa, oob_check, preload_q>
+                    (tile_raw_K, tile_K, 2*k0_start, 2*k0_diff, raw_row_size, k_VKQ_sup);
             } else {
                 flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_K, nwarps, nbatch_fa, oob_check>
                     ((const char *) K_h2 + int64_t(k_VKQ_0)*stride_K, tile_K, 2*k0_start, 2*k0_diff, stride_K, k_VKQ_sup);
@@ -850,7 +899,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
 
-        if constexpr (nstages <= 1) {
+        if constexpr (nstages <= 1 && !preload_q) { // preload_q: the barrier after waiting for the raw tile is enough
             __syncthreads(); // Only needed if tile_K == tile_V.
         }
     }
@@ -1115,7 +1164,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
-    if constexpr (nstages > 1) {
+    if constexpr (nstages > 1 || preload_q) {
         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
         // Preload K tile for next iteration:
@@ -1127,8 +1176,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                     (mask_h, tile_mask, stride_mask, k_VKQ_0 + nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
             }
-            flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_0 + nbatch_fa, k_VKQ_sup, nullptr);
+            if constexpr (preload_q) {
+                flash_attn_ext_f16_preload_tile_q4_0<DKQ, nwarps, nbatch_fa>
+                    ((const char *) K_h2 + int64_t(k_VKQ_0 + nbatch_fa)*stride_K, tile_raw_K, stride_K);
+            } else {
+                flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                    (K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_0 + nbatch_fa, k_VKQ_sup, nullptr);
+            }
         }
     }
 
@@ -1149,6 +1203,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     if (use_cp_async) {
                         cp_async_wait_all();
                     }
+                } else if constexpr (preload_q) {
+                    flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_V, nwarps, nbatch_fa, oob_check, preload_q>
+                        (tile_raw_V, tile_V, i0_start, i0_diff, raw_row_size, k_VKQ_sup);
                 } else {
                     flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_V, nwarps, nbatch_fa, oob_check>
                         ((const char *) V_h2 + int64_t(k_VKQ_0)*stride_V, tile_V, i0_start, i0_diff, stride_V, k_VKQ_sup);
@@ -1199,7 +1256,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
 #endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 
-        if constexpr (nstages <= 1) {
+        if constexpr (nstages <= 1 && !preload_q) { // preload_q: the barrier after waiting for the raw tile is enough
             __syncthreads(); // Only needed if tile_K == tile_V.
         }
     }
@@ -1328,7 +1385,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
-template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, ggml_type type_KV>
+template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, ggml_type type_KV, bool preload_q>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -1474,7 +1531,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     int kb0 = kb0_start;
 
     // Preload mask and K data for first iteration when using cp_async with multiple stages:
-    if constexpr (nstages > 1) {
+    if constexpr (nstages > 1 || preload_q) {
         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
         static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
         constexpr bool use_cp_async = true;
@@ -1484,8 +1541,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
         }
-        flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-            (K_h2, tile_K, nbatch_K2, stride_K, kb0*nbatch_fa, k_VKQ_sup, nullptr);
+        if constexpr (preload_q) {
+            static_assert(Q_in_reg, "no shared memory left for the raw tiles");
+            flash_attn_ext_f16_preload_tile_q4_0<DKQ, nwarps, nbatch_fa>
+                ((const char *) K_h2 + int64_t(kb0)*nbatch_fa*stride_K, (char *) (tile_mask + ncols1*(nbatch_fa + 8)), stride_K);
+        } else {
+            flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                (K_h2, tile_K, nbatch_K2, stride_K, kb0*nbatch_fa, k_VKQ_sup, nullptr);
+        }
     }
 
     // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
@@ -1496,7 +1559,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV>
+                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV, preload_q>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
@@ -1505,7 +1568,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
         flash_attn_ext_f16_iter
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV>
+              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV, preload_q>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
@@ -1516,7 +1579,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV>
+                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV, preload_q>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
@@ -1525,7 +1588,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         constexpr int  k_VKQ_sup = nbatch_fa;
         flash_attn_ext_f16_iter
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV>
+             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV, preload_q>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
@@ -1533,7 +1596,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     // With multi-stage loading there is no __syncthreads at the end of the iter,
     //     there can be a race condition on shared memory access for combining/writing back results.
-    if constexpr (nstages > 1 && nwarps*cols_per_warp > nbatch_fa) {
+    if constexpr ((nstages > 1 && nwarps*cols_per_warp > nbatch_fa) || preload_q) {
         __syncthreads();
     }
 
@@ -1935,7 +1998,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, ggml_type type_KV>
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, ggml_type type_KV, bool preload_q = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
         const char * Q_ptr,
@@ -1986,6 +2049,12 @@ static __global__ void flash_attn_ext_f16(
         NO_DEVICE_CODE;
         return;
     }
+#ifndef CP_ASYNC_AVAILABLE
+    if (preload_q) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // CP_ASYNC_AVAILABLE
 #ifdef VOLTA_MMA_AVAILABLE
     if (ncols1*ncols2 < 32) {
         NO_DEVICE_CODE;
@@ -2079,12 +2148,12 @@ static __global__ void flash_attn_ext_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_KV>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_KV, preload_q>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_KV>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_KV, preload_q>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
         }
@@ -2128,7 +2197,7 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_KV>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_KV, preload_q>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
 #else
@@ -2188,14 +2257,26 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2);
     const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
 
-    const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;
+    float logit_softcap;
+    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+
+    bool preload_q = false;
+    if constexpr (ggml_cuda_fattn_mma_may_preload_q(DKQ, DV, ncols1, ncols2, type_KV)) {
+        static const bool disabled = ggml_cuda_env_tristate("GGML_CUDA_FA_PRELOAD_Q") == 0;
+        // cp.async copies aligned 16 byte chunks
+        preload_q = !disabled && cp_async_available(cc) && logit_softcap == 0.0f &&
+            ggml_cuda_is_aligned(dst->src[1], 16) && ggml_cuda_is_aligned(dst->src[2], 16) && ggml_cuda_is_aligned(dst->src[3], 16);
+    }
+    const size_t nbytes_shared_raw = preload_q ? 2*nbatch_fa*ggml_cuda_fattn_mma_q4_0_row_size(DKQ) : 0;
+
+    const size_t nbytes_shared_KV = (nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage) + nbytes_shared_raw;
 
     const size_t nbytes_shared_total = std::max(nbytes_shared_combine, Q_in_reg ?
         std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
                  nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
 
-    float logit_softcap;
-    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+    // the raw tiles reuse the shared memory that the block has anyway to combine the results: more would mean fewer blocks per SM
+    GGML_ASSERT(!preload_q || nbytes_shared_total == std::max(nbytes_shared_combine, nbytes_shared_Q));
 
 #if defined(GGML_USE_HIP)
     using fattn_kernel_ptr_t = const void*;
@@ -2233,11 +2314,16 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         {
             constexpr bool use_sparse_kernel = false;
             fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_KV>;
+            if constexpr (ggml_cuda_fattn_mma_may_preload_q(DKQ, DV, ncols1, ncols2, type_KV)) {
+                if (preload_q) {
+                    fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_KV, true>;
+                }
+            }
 
-            static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-            if (!shared_memory_limit_raised[id]) {
+            static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES][2] = {{false}};
+            if (!shared_memory_limit_raised[id][preload_q]) {
                 CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-                shared_memory_limit_raised[id] = true;
+                shared_memory_limit_raised[id][preload_q] = true;
             }
         }
     } else {

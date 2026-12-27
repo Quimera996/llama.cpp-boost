@@ -351,6 +351,7 @@ These are on by default and give the same bits as the old way.
 
 | Switch | Effect |
 |---|---|
+| `GGML_CUDA_FA_PRELOAD_Q=0` (environment variable) | Flash attention with head size 256 on a q4_0 K/V cache does not load the next K and V tile ahead while the tensor cores work. The loading ahead is for cards with compute capability 8.0 or higher and tiles of 32 or 64 columns with at least 2 query heads per K/V head: 3 or more queries at once with 24 query heads on 4 K/V heads. It needs no more shared memory per block than before. |
 | `-DGGML_CUDA_FA_DEQUANT_F32` in `CMAKE_CUDA_FLAGS` (build flag) | The attention kernels that read a q4_0 or q8_0 K/V cache in place convert it to F16 with F32 instead of half-precision arithmetic. A runtime switch would double all of these kernels. |
 
 ### Unified Memory
