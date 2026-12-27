@@ -46,3 +46,14 @@ The bias table of the dense attention (pad, matmul, subtract the sinks) is one k
 |---|---|
 | `GGML_CUDA_DISABLE_REL_BIAS_FUSION=1` | three ops, the matmul with the TF32 precision of cuBLAS |
 | `LLAMA_INKLING_AS_CUDA=1` | for tests: every backend gets the graph that is built for CUDA. Read at each graph build |
+
+## Small batches in a long chat
+
+The dense attention kernel for 2 to 8 tokens reads F16 only and makes an F16 copy of the whole K/V cache of another type. Such a batch, for example the end of every prompt, now takes the banded kernel when the copy would be larger than 32 MiB. The banded kernel reads the cache in place. Its bias product is computed in exact FP32.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LLAMA_INKLING_DENSE_COPY_MAX_MIB` | 32 | the largest F16 copy in MiB, 0: never dense with a copy. Read at each graph build |
+| `LLAMA_INKLING_DENSE_KV_MAX` | not set | the largest chat in cells for which a small batch stays dense. If it is set, the limit in MiB is not used, and a long chat can run out of device memory |
+| `LLAMA_INKLING_DENSE_NMAX` | 8 | the largest batch that may take the dense kernel |
+| `LLAMA_INKLING_BANDED_BIAS_TF32=N` | 0 | batches of N tokens or more have the bias product with the TF32 precision of cuBLAS, 1: all batches |

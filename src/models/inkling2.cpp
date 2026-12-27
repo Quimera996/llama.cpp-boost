@@ -30,6 +30,15 @@ static bool inkling2_banded_causal_enabled() {
 static constexpr int64_t n_tokens_dense_max = 8;
 static constexpr int64_t n_kv_dense_max     = INT64_MAX;
 
+// The FA tile kernel of CUDA reads F16 only. K and V of another type are copied to F16, all n_kv cells, by every such
+// ubatch: 2 bytes per value, 4096 bytes per cell for Inkling 2 Mini with q4_0 K and V (625 MiB at 160K cells). The copy
+// lies behind the output of the attention op (ggml_cuda_flash_attn_ext_get_alloc_size), in the compute buffer, and the
+// graphs reserved at load do not hold it: a graph that needs more than they do makes the buffer grow, for good.
+// Such caches stay dense only while the copy is at most this many bytes (8192 cells for the Mini), F16 K and V have no
+// limit. LLAMA_INKLING_DENSE_COPY_MAX_MIB overrides the bytes (0: never dense with a copy), and LLAMA_INKLING_DENSE_KV_MAX,
+// if set, is the limit in cells for every cache type
+static constexpr int64_t n_dense_copy_max = int64_t(32) << 20;
+
 static int64_t inkling2_env_i64(const char * name, int64_t def) {
     const char * env = getenv(name);
     return env == nullptr ? def : std::max<int64_t>(0, atoll(env));
@@ -42,16 +51,32 @@ static int64_t inkling2_dense_n_max(bool cuda) {
     return getenv("LLAMA_INKLING_DENSE_NMAX") ? v : (cuda ? n_tokens_dense_max : 1);
 }
 
-static int64_t inkling2_dense_kv_max() {
-    static const int64_t v = inkling2_env_i64("LLAMA_INKLING_DENSE_KV_MAX", n_kv_dense_max);
-    return v;
+// the cells a dense few-token ubatch may span. n_copy_cell: bytes per cell of the F16 copy of K and V, 0 without a copy
+// LLAMA_INKLING_DENSE_KV_MAX is read once, LLAMA_INKLING_DENSE_COPY_MAX_MIB at each graph build, so that a test can change it
+static int64_t inkling2_dense_kv_max(int64_t n_copy_cell) {
+    static const bool    is_set = getenv("LLAMA_INKLING_DENSE_KV_MAX") != nullptr;
+    static const int64_t v      = inkling2_env_i64("LLAMA_INKLING_DENSE_KV_MAX", n_kv_dense_max);
+    if (is_set || n_copy_cell <= 0) {
+        return v;
+    }
+    const char *  env        = getenv("LLAMA_INKLING_DENSE_COPY_MAX_MIB");
+    const int64_t n_copy_max = env == nullptr ? n_dense_copy_max : std::clamp<int64_t>(atoll(env), 0, INT64_MAX >> 20) << 20;
+    return n_copy_max/n_copy_cell;
 }
 
 // LLAMA_INKLING_AS_CUDA=1: every layer takes the graph choices that are made for a layer on CUDA only: the banded decode
-// step and the node order of the dense bias (for tests of the graph without a CUDA device)
+// step, the limit of the F16 copy, the node order of the dense bias and the exact bias product of the banded attention (for tests
+// of the graph without a CUDA device)
 bool llama_model_inkling2::env_as_cuda() {
     const char * env = getenv("LLAMA_INKLING_AS_CUDA");
     return env != nullptr && atoi(env) != 0;
+}
+
+// LLAMA_INKLING_BANDED_BIAS_TF32=n: ubatches of n tokens or more have the bias product of the banded attention without the request for
+// exact FP32 (1: every ubatch, 0: none; to measure what the request costs)
+static bool inkling2_banded_bias_tf32(int64_t n_tokens) {
+    static const int64_t n_min = inkling2_env_i64("LLAMA_INKLING_BANDED_BIAS_TF32", 0);
+    return n_min > 0 && n_tokens >= n_min;
 }
 
 static int inkling2_banded_pos_mode() {
@@ -604,6 +629,15 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
         tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16);
     all_as_cuda = llama_model_inkling2::env_as_cuda();
+    // the values per cell of the K and V that the full-attention layers on CUDA read: of the widest such layer, 0 if none
+    int64_t n_k_cuda = 0;
+    int64_t n_v_cuda = 0;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (!hparams.is_swa(il) && as_cuda(model.dev_layer(il))) {
+            n_k_cuda = std::max<int64_t>(n_k_cuda, hparams.n_embd_k_gqa(il));
+            n_v_cuda = std::max<int64_t>(n_v_cuda, hparams.n_embd_v_gqa(il));
+        }
+    }
     decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && kv_converted;
     // a few-token ubatch (speculative verify, prompt tails) over a short enough cache stays dense too: the FA tile
     // kernel with the indexed bias beats the banded op plus its merge there. n_kv is part of can_reuse(), so a reused
@@ -615,8 +649,10 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "CPU";
         dense_cuda = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
     }
+    // the bytes per cell of the F16 copy that the FA tile kernel makes, see n_dense_copy_max: only on CUDA
+    const int64_t n_copy_cell = sizeof(ggml_fp16_t)*((tk == GGML_TYPE_F16 ? 0 : n_k_cuda) + (tv == GGML_TYPE_F16 ? 0 : n_v_cuda));
     const bool small_dense = n_tokens > 1 && n_tokens <= inkling2_dense_n_max(dense_cuda) && !kv_converted &&
-        (int64_t) base->get_n_kv() <= inkling2_dense_kv_max();
+        (int64_t) base->get_n_kv() <= inkling2_dense_kv_max(n_copy_cell);
     inp->banded     = cparams.flash_attn && ((n_tokens > 1 && !small_dense) || decode_banded);
     inp->banded_pad = n_tokens <= n_tokens_banded_min;
     // the cells of several sequences, or of a wrapped cache, are not the positions: the banded attention then
@@ -896,7 +932,18 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 // padded span: the band shifted by the padding, zero (the padded row) past the extent
                 rel_bias = ggml_get_rows(ctx0, ggml_pad(ctx0, rel_bias, 0, 1, 0, 0), shift);
             }
-            ggml_tensor * rel_b = ggml_mul_mat(ctx0, rel_bias, Rcur);
+            // The product in exact FP32, as in inkling.cpp: without the request the CUDA backend gives it to cuBLAS with TF32
+            // (unless it is small enough for its float vector kernel), which rounds the table and Rcur to 11 bits and moves a
+            // bias by up to 1e-3 of its size, while the dense attention has its bias from an FP32 kernel. One matrix for all
+            // tokens, so that cuBLAS gets one GEMM. Only for a layer on CUDA: the other backends compute it in FP32 anyway, and
+            // the scheduler moves a product of n_head*n_tokens columns from a layer on the CPU to the GPU, which splits the graph
+            ggml_tensor * rel_b;
+            if (!as_cuda(dev) || inkling2_banded_bias_tf32(n_tokens)) {
+                rel_b = ggml_mul_mat(ctx0, rel_bias, Rcur);
+            } else {
+                rel_b = ggml_mul_mat(ctx0, rel_bias, ggml_reshape_2d(ctx0, Rcur, Rcur->ne[0], n_head*n_tokens));
+                ggml_prec_set_acc(rel_b, GGML_PREC_F32_PEDANTIC);
+            }
             rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
             cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
             ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));

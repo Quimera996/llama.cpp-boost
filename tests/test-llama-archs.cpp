@@ -53,6 +53,8 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
 struct tensor_data_params {
     size_t seed;
     float  stdev;
+    float  rel_bias_scale = 1.0f; // of the relative-position bias of Inkling 2
+    float  sink_scale     = 1.0f; // of its sink projection
 };
 
 // fills the values of one tensor, the name carries whatever the property needs
@@ -132,14 +134,32 @@ static void fill_exp_probs_b(std::vector<float> & dst, const char *, const tenso
     }
 }
 
+// the relative-position bias and the sinks of Inkling 2 are small with random weights: a test of how the attention adds them makes
+// them larger
+static void fill_rel_bias(std::vector<float> & dst, const char * name, const tensor_data_params & params) {
+    fill_normal(dst, name, params);
+    for (float & v : dst) {
+        v *= params.rel_bias_scale;
+    }
+}
+
+static void fill_sink_proj(std::vector<float> & dst, const char * name, const tensor_data_params & params) {
+    fill_normal(dst, name, params);
+    for (float & v : dst) {
+        v *= params.sink_scale;
+    }
+}
+
 // a tensor whose values hold a property of their own, matched on a substring of its name, first match wins
 static const struct { const char * match; tensor_filler fill; } TENSOR_FILLERS[] = {
-    { "ssm_a",        fill_ssm_a        },
-    { "_resid_",      fill_resid_gate   },
-    { "exp_probs_b",  fill_exp_probs_b  },
-    { "ffn.act",      fill_ffn_act      },
-    { "rope_freqs",   fill_rope_factors },
-    { "rope_factors", fill_rope_factors },
+    { "ssm_a",          fill_ssm_a        },
+    { "_resid_",        fill_resid_gate   },
+    { "exp_probs_b",    fill_exp_probs_b  },
+    { "ffn.act",        fill_ffn_act      },
+    { "rope_freqs",     fill_rope_factors },
+    { "rope_factors",   fill_rope_factors },
+    { "attn_rel_bias",  fill_rel_bias     },
+    { "attn_sink_proj", fill_sink_proj    },
 };
 
 static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
@@ -257,7 +277,9 @@ struct kv_writer {
 
 // looped: an inkling2 file in the earlier looped layout (one block per visit), loaded as inkling2_loop
 // q8_attn: Q8_0 attention projections (Inkling 2 only)
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool looped = false, const bool q8_attn = false) {
+// gqa3: 6 heads of size 128 over 2 K/V heads, the head size and GQA ratio of Inkling 2 Mini, for the banded attention (Inkling 2 only)
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool looped = false, const bool q8_attn = false,
+        const bool gqa3 = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -342,8 +364,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_HRM_TEXT) {
         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
     } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-        n_embd  = q8_attn ? 256 : 128; // CUDA pads the last row of a quantized weight to 512 values, as for the 2304 of the released model
-        n_head  = 4;
+        n_embd  = gqa3 ? 768 : q8_attn ? 256 : 128; // CUDA pads the last row of a quantized weight to 512 values, as for the 2304 of the released model
+        n_head  = gqa3 ? 6 : 4;
         n_ff    = 24;
         n_layer = looped || arch == LLM_ARCH_INKLING2_LOOP ? 4 : 3; // looped: prelude, two visits of the core, coda
     }
@@ -355,6 +377,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_LIMITE || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_RICURSIVE ||
             arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_MINICPM5_MOE) {
         n_head_kv = 2; // GQA coverage
+    } else if (gqa3) {
+        n_head_kv = 2;
     }
     if (arch == LLM_ARCH_BEAM) {
         n_head    = 4;
@@ -1011,7 +1035,7 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const float rel_bias_scale = 1.0f, const float sink_scale = 1.0f) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1021,7 +1045,7 @@ static llama_model_ptr get_model(
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
 
-    tensor_data_params tensor_params = { seed, stdev };
+    tensor_data_params tensor_params = { seed, stdev, rel_bias_scale, sink_scale };
     llama_model_ptr model(gguf_ctx != nullptr ?
         llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
         llama_model_load_from_file_ptr(file, model_params));
@@ -1266,6 +1290,7 @@ struct decode_trace {
     std::vector<std::string> ops;     // the ops without the views, a CONCAT with its dim
     std::vector<std::string> weights; // what the matmuls read as src0
     std::vector<std::string> merged;  // the merged weights among them, see post_load_data of llama_model_inkling2 and llama_model_inkling2_loop
+    int                      n_rel_exact = 0; // the products with Rcur that are asked to be exact FP32 (GGML_PREC_F32_PEDANTIC)
 
     // the values that show the six attention projections of each layer visit of the Inkling 2 graph: Qcur, Kcur, Vcur and Rcur, which
     // the graph names, the gate after its sigmoid ("gate-<n>") and the bias table, which holds the sinks ("bias-<n>", a dense attention)
@@ -1367,6 +1392,7 @@ static decode_trace trace_decode(llama_model * model, const std::vector<llama_to
         }
         if (ask) {
             trace.nodes.push_back(t->op);
+            trace.n_rel_exact += t->op == GGML_OP_MUL_MAT && strncmp(t->src[1]->name, "Rcur-", 5) == 0 && t->op_params[0] == GGML_PREC_F32_PEDANTIC;
         }
         if (ask && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
             std::string op = ggml_op_desc(t);
@@ -1647,6 +1673,709 @@ static std::string check_stacked_attn(const llm_arch arch, const bool looped, co
         if (n_matmul_stack != n_visit_stack || n_matmul_separate != 6*(n_visit - n_visit_stack) || (mode == SPLIT && n_blk1 != 0)) {
             return name + ": " + std::to_string(n_matmul_stack) + " stacked and " + std::to_string(n_matmul_separate) + " separate matmuls, not " +
                 std::to_string(n_visit_stack) + " and " + std::to_string(6*(n_visit - n_visit_stack));
+        }
+    }
+    return "";
+}
+
+// One attention op of a run of check_kv_q4: what the backend computed, and the same computed here from the inputs of the op.
+// For a query and a head, over the cells that the mask (or the causal op) leaves:
+//   weight = exp(scale*Q.K + mask + bias), out = sum(weight*V)/(exp(sink) + sum(weight))
+// - FLASH_ATTN_EXT: bias = table[indices[cell, query], head, query] (ggml_flash_attn_ext_add_indexed_bias), or none: it is in the mask
+// - FLASH_ATTN_EXT_BANDED: bias = rel[distance, head, query] for 0 <= distance < extent, the distance from the positions of the
+//   cells if the op has them, else from the cell numbers; a causal op takes no cell at a negative distance (ggml.h)
+// K and V are read as the cache holds them: a quantized row has the values that every kernel reads. The sums are in double, so
+// "exact" has none of what the kernels round: the CPU kernels and the dense one-query CUDA kernel quantize Q to 8 bits for a
+// quantized K, the dense CUDA kernel for several queries reads an F16 copy of K and V and sums in half precision (fattn-vec.cuh,
+// fattn-tile.cuh)
+struct kv_q4_attn {
+    bool               banded = false;
+    std::vector<float> out;   // [n_embd_head, n_head, n_tokens], what "kqv_out-<layer>" names
+    std::vector<float> exact; // the same from the inputs; empty: an op that is not one of the forms above
+    std::vector<float> q;     // the queries as the op got them
+    std::vector<float> bias;  // [n_kv, n_head, n_tokens]: mask + bias - sink, -inf for a cell that is not taken
+    double             rel_err = -1.0; // banded: how far its bias is from the product of the table and Rcur in double, see rel_exact_err
+    bool               rel_f32 = false; // banded: whether that product is asked to be exact FP32 (GGML_PREC_F32_PEDANTIC)
+    uint64_t           kv_hash = 0;    // of the bytes of K and V as the op read them (FNV-1a)
+
+    static std::vector<uint8_t> bytes(const ggml_tensor * t) {
+        std::vector<uint8_t> data(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, data.data(), 0, data.size());
+        return data;
+    }
+
+    // the rows of K or V as floats, [n_embd_head, n_head_kv, n_kv]; hash: updated with their bytes
+    static std::vector<float> rows(const ggml_tensor * t, uint64_t & hash) {
+        const std::vector<uint8_t> data = bytes(t);
+        const ggml_type_traits * traits = ggml_get_type_traits(t->type);
+        const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+        std::vector<float> res(t->ne[0]*t->ne[1]*t->ne[2]);
+        for (int64_t c = 0; c < t->ne[1]; c++) {
+            for (int64_t g = 0; g < t->ne[2]; g++) {
+                const uint8_t * src = data.data() + c*t->nb[1] + g*t->nb[2];
+                float         * dst = res.data() + (c*t->ne[2] + g)*t->ne[0];
+                if (traits->to_float != nullptr) {
+                    traits->to_float(src, dst, t->ne[0]);
+                } else {
+                    memcpy(dst, src, t->ne[0]*sizeof(float));
+                }
+                for (size_t i = 0; i < row_size; i++) {
+                    hash = (hash ^ src[i])*0x100000001b3ull;
+                }
+            }
+        }
+        return res;
+    }
+
+    template <typename T>
+    static T at(const std::vector<uint8_t> & data, const size_t offset) {
+        T value;
+        GGML_ASSERT(offset + sizeof(T) <= data.size());
+        memcpy(&value, data.data() + offset, sizeof(T));
+        return value;
+    }
+
+    // mul: the MUL_MAT of the bias table [n_relative, n_rows] and Rcur [n_relative, n_head (x n_tokens), ...] that has just run
+    // returns the largest difference to the same product in double, -1 for other shapes
+    // (the bias of the banded attention is a plain MUL_MAT. The CUDA backend gives it to its float vector kernel if it has 64
+    // rows or more and 8 columns or less, else to cuBLAS, whose handle allows TF32: ggml_cuda_mul_mat, cublas_handle(). TF32
+    // moved the bias of this test by 2e-3 to 5e-3 on an RTX 4070, so the graph asks for exact FP32)
+    static double rel_exact_err(const ggml_tensor * mul) {
+        const ggml_tensor * w = mul->src[0];
+        const ggml_tensor * r = mul->src[1];
+        if (w->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || w->ne[0] != r->ne[0] || w->ne[2]*w->ne[3] != 1 ||
+                r->ne[3] != 1 || mul->ne[0] != w->ne[1] || mul->ne[1] != r->ne[1] || mul->ne[2] != r->ne[2] || !ggml_is_contiguous(mul)) {
+            return -1.0;
+        }
+        const std::vector<uint8_t> w_data = bytes(w);
+        const std::vector<uint8_t> r_data = bytes(r);
+        const std::vector<uint8_t> y_data = bytes(mul);
+        double err = 0.0;
+        for (int64_t it = 0; it < r->ne[2]; it++) {
+            for (int64_t ih = 0; ih < r->ne[1]; ih++) {
+                for (int64_t row = 0; row < w->ne[1]; row++) {
+                    double sum = 0.0;
+                    for (int64_t i = 0; i < w->ne[0]; i++) {
+                        sum += (double) at<float>(w_data, i*w->nb[0] + row*w->nb[1])*at<float>(r_data, i*r->nb[0] + ih*r->nb[1] + it*r->nb[2]);
+                    }
+                    err = std::max(err, fabs(sum - at<float>(y_data, row*mul->nb[0] + ih*mul->nb[1] + it*mul->nb[2])));
+                }
+            }
+        }
+        return err;
+    }
+
+    // op: a FLASH_ATTN_EXT or FLASH_ATTN_EXT_BANDED node that has just run, so that its inputs are still what it read
+    static kv_q4_attn read(const ggml_tensor * op) {
+        const ggml_tensor * q     = op->src[0];
+        const ggml_tensor * k     = op->src[1];
+        const ggml_tensor * v     = op->src[2];
+        const ggml_tensor * mask  = op->src[3];
+        const ggml_tensor * sinks = op->src[4];
+
+        kv_q4_attn res;
+        res.banded = op->op == GGML_OP_FLASH_ATTN_EXT_BANDED;
+        res.out.resize(ggml_nelements(op));
+        ggml_backend_tensor_get(op, res.out.data(), 0, ggml_nbytes(op));
+
+        // the bias of the dense op, and of the banded one with its positions and its causal flag (op parameter 6, ggml-impl.h)
+        const ggml_tensor * table   = res.banded ? nullptr : op->src[6];
+        const ggml_tensor * indices = res.banded ? nullptr : op->src[7];
+        const ggml_tensor * rel     = res.banded ? op->src[6] : nullptr;
+        const ggml_tensor * k_pos   = res.banded ? op->src[7] : nullptr;
+        const ggml_tensor * q_pos   = res.banded ? op->src[8] : nullptr;
+        const bool          causal  = res.banded && ((const int32_t *) op->op_params)[6] != 0;
+
+        // scale, ALiBi bias, soft cap
+        const float * params = (const float *) op->op_params;
+
+        const int64_t n_embd_head = q->ne[0];
+        const int64_t n_tokens    = q->ne[1];
+        const int64_t n_head      = q->ne[2];
+        const int64_t n_kv        = k->ne[1];
+        const int64_t n_head_kv   = k->ne[2];
+        const bool    known       = q->type == GGML_TYPE_F32 && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && op->src[5] == nullptr &&
+            k->ne[0] == n_embd_head && v->ne[0] == n_embd_head && v->ne[1] == n_kv && v->ne[2] == n_head_kv && n_head % n_head_kv == 0 &&
+            (k->type == GGML_TYPE_F32 || ggml_get_type_traits(k->type)->to_float != nullptr) &&
+            (v->type == GGML_TYPE_F32 || ggml_get_type_traits(v->type)->to_float != nullptr) &&
+            params[1] == 0.0f && params[2] == 0.0f &&
+            (mask == nullptr || (mask->type == GGML_TYPE_F16 && mask->ne[0] == n_kv && mask->ne[1] >= n_tokens && mask->ne[3] == 1)) &&
+            (sinks == nullptr || sinks->type == GGML_TYPE_F32) &&
+            (res.banded ? rel != nullptr && rel->type == GGML_TYPE_F32 && rel->ne[3] == 1 && (k_pos == nullptr) == (q_pos == nullptr) &&
+                          (k_pos == nullptr || (k_pos->type == GGML_TYPE_I32 && q_pos->type == GGML_TYPE_I32 && k_pos->ne[1] == 1 && q_pos->ne[1] == 1))
+                        : (table == nullptr) == (indices == nullptr) &&
+                          (table == nullptr || (table->type == GGML_TYPE_F32 && indices->type == GGML_TYPE_I32)));
+        if (!known) {
+            return res;
+        }
+
+        const std::vector<uint8_t> q_data     = bytes(q);
+        res.kv_hash = 0xcbf29ce484222325ull;
+        const std::vector<float>   k_rows     = rows(k, res.kv_hash);
+        const std::vector<float>   v_rows     = rows(v, res.kv_hash);
+        const std::vector<uint8_t> mask_data  = mask  ? bytes(mask)  : std::vector<uint8_t>();
+        const std::vector<uint8_t> sink_data  = sinks ? bytes(sinks) : std::vector<uint8_t>();
+        const std::vector<uint8_t> bias_data  = res.banded ? bytes(rel) : table ? bytes(table) : std::vector<uint8_t>();
+        const std::vector<uint8_t> index_data = indices ? bytes(indices) : std::vector<uint8_t>();
+        const std::vector<uint8_t> k_pos_data = k_pos ? bytes(k_pos) : std::vector<uint8_t>();
+        const std::vector<uint8_t> q_pos_data = q_pos ? bytes(q_pos) : std::vector<uint8_t>();
+
+        res.exact.resize(res.out.size());
+        res.q.resize(n_embd_head*n_head*n_tokens);
+        res.bias.resize(n_kv*n_head*n_tokens);
+
+        std::vector<double> logit(n_kv);
+        std::vector<double> sum_v(n_embd_head);
+        for (int64_t iq = 0; iq < n_tokens; iq++) {
+            for (int64_t ih = 0; ih < n_head; ih++) {
+                const int64_t ig    = ih/(n_head/n_head_kv);
+                float       * q_row = res.q.data() + (iq*n_head + ih)*n_embd_head;
+                memcpy(q_row, q_data.data() + iq*q->nb[1] + ih*q->nb[2], n_embd_head*sizeof(float));
+
+                const bool   has_sink = sinks != nullptr;
+                const double sink     = has_sink ? at<float>(sink_data, ih*sinks->nb[0] + (sinks->ne[1] > 1 ? iq*sinks->nb[1] : 0)) : 0.0;
+
+                double logit_max = has_sink ? sink : -INFINITY;
+                for (int64_t ic = 0; ic < n_kv; ic++) {
+                    double add = mask ? ggml_fp16_to_fp32(at<ggml_fp16_t>(mask_data, ic*mask->nb[0] + iq*mask->nb[1] + (ih % mask->ne[2])*mask->nb[2])) : 0.0;
+                    if (res.banded) {
+                        int64_t dist = iq + (n_kv - n_tokens) - ic;
+                        if (k_pos) {
+                            const int32_t pos = at<int32_t>(k_pos_data, ic*k_pos->nb[0]);
+                            dist = pos < 0 ? -1 : (int64_t) at<int32_t>(q_pos_data, iq*q_pos->nb[0]) - pos;
+                        }
+                        if (causal && dist < 0) {
+                            add = -INFINITY;
+                        } else if (dist >= 0 && dist < rel->ne[0]) {
+                            add += at<float>(bias_data, dist*rel->nb[0] + ih*rel->nb[1] + iq*rel->nb[2]);
+                        }
+                    } else if (table) {
+                        const int32_t bin = at<int32_t>(index_data, ic*indices->nb[0] + iq*indices->nb[1]);
+                        GGML_ASSERT(bin >= 0 && bin < table->ne[0]);
+                        add += at<float>(bias_data, bin*table->nb[0] + ih*table->nb[1] + iq*table->nb[2]);
+                    }
+                    res.bias[(iq*n_head + ih)*n_kv + ic] = add - sink;
+
+                    logit[ic] = -INFINITY;
+                    if (add != -INFINITY) {
+                        const float * k_row = k_rows.data() + (ic*n_head_kv + ig)*n_embd_head;
+                        double kq = 0.0;
+                        for (int64_t i = 0; i < n_embd_head; i++) {
+                            kq += (double) q_row[i]*k_row[i];
+                        }
+                        logit[ic] = params[0]*kq + add;
+                        logit_max = std::max(logit_max, logit[ic]);
+                    }
+                }
+
+                double sum = has_sink ? exp(sink - logit_max) : 0.0;
+                std::fill(sum_v.begin(), sum_v.end(), 0.0);
+                for (int64_t ic = 0; ic < n_kv; ic++) {
+                    if (logit[ic] == -INFINITY) {
+                        continue;
+                    }
+                    const double  weight = exp(logit[ic] - logit_max);
+                    const float * v_row  = v_rows.data() + (ic*n_head_kv + ig)*n_embd_head;
+                    sum += weight;
+                    for (int64_t i = 0; i < n_embd_head; i++) {
+                        sum_v[i] += weight*v_row[i];
+                    }
+                }
+                for (int64_t i = 0; i < n_embd_head; i++) {
+                    res.exact[(iq*n_head + ih)*n_embd_head + i] = sum > 0.0 ? sum_v[i]/sum : 0.0;
+                }
+            }
+        }
+        return res;
+    }
+};
+
+// one run of check_kv_q4: the generation after a prompt, batch by batch
+struct kv_q4_run {
+    typedef std::map<std::string, std::vector<uint8_t>> memory_t;
+
+    struct batch_t {
+        std::vector<float>                logits;
+        std::map<std::string, kv_q4_attn> attn;        // the attention ops by the layer of "kqv_out-<layer>"
+        std::vector<std::string>          attn_layers; // their layers, in the order they ran
+        memory_t                          memory;      // the tensors of the memory by name, after the batch
+    };
+    std::vector<batch_t> batches;
+
+    size_t n_bytes_token = 0;     // at most what one token stores in the quantized K and V
+    int    n_banded      = 0;     // the attention ops of the generation
+    int    n_dense       = 0;
+    bool   generating    = false;
+
+    const ggml_tensor * op_read = nullptr; // the attention op that ran last, until the graph names its output
+    kv_q4_attn          attn_read;
+    const ggml_tensor * rel_read = nullptr; // the bias product of a banded attention that ran last
+    double              rel_err  = -1.0;
+    bool                rel_f32  = false;
+    std::string         error;             // an attention output that is not the output of the op before it
+
+    // "kqv_out-<layer>", not the views that take their names from it
+    static bool is_attn_out(const ggml_tensor * t) {
+        const size_t n = strlen("kqv_out-");
+        return strncmp(t->name, "kqv_out-", n) == 0 && t->name[n] != '\0' && strspn(t->name + n, "0123456789") == strlen(t->name + n);
+    }
+
+    // whether the K and V of a layer, which its attention reads, have the same bytes in two memories
+    // their names: "cache_k_l<layer>" and "cache_v_l<layer>", with a tag of the cache before the k or v and " (view)" behind
+    static bool same_kv(const memory_t & a, const memory_t & b, const std::string & layer) {
+        bool found = false;
+        for (const auto & [name, data] : a) {
+            const std::string base = name.substr(0, name.find(' '));
+            const bool is_kv = base.rfind("cache_", 0) == 0 && base.size() > layer.size() + 3 &&
+                (base.compare(base.size() - layer.size() - 3, std::string::npos, "k_l" + layer) == 0 ||
+                 base.compare(base.size() - layer.size() - 3, std::string::npos, "v_l" + layer) == 0);
+            if (!is_kv) {
+                continue;
+            }
+            const auto it = b.find(name);
+            if (it == b.end() || it->second != data) {
+                return false;
+            }
+            found = true;
+        }
+        return found;
+    }
+};
+
+// the first n_prompt tokens as one batch, a hole of n_hole positions in it with the positions behind the hole shifted down
+// (0: none), then the other tokens in batches of n_batch tokens
+// sync: after each batch the memory takes the bytes that this run had after the same batch, so that the next batch starts from them
+static kv_q4_run run_kv_q4(llama_model * model, const std::vector<llama_token> & tokens, const uint32_t n_prompt, const uint32_t n_batch,
+        const uint32_t n_hole, const kv_q4_run * sync) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    kv_q4_run run;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx             = 0;
+    ctx_params.n_threads         = 4;
+    ctx_params.n_threads_batch   = 4;
+    ctx_params.n_ubatch          = 64;
+    ctx_params.type_k            = GGML_TYPE_Q4_0;
+    ctx_params.type_v            = GGML_TYPE_Q4_0;
+    ctx_params.cb_eval_user_data = &run;
+    ctx_params.cb_eval           = [](ggml_tensor * t, bool ask, void * user_data) {
+        kv_q4_run & run = *(kv_q4_run *) user_data;
+        if (!run.generating) {
+            return !ask;
+        }
+        // the bias of a banded attention: table . Rcur. Not the one of a dense attention (PAD -> MUL_MAT -> SUB): the CUDA backend
+        // fuses those three nodes only if they run together
+        const bool is_rel = t->op == GGML_OP_MUL_MAT && t->src[0]->op != GGML_OP_PAD && strncmp(t->src[1]->name, "Rcur-", 5) == 0;
+        if (!ask && is_rel) {
+            run.rel_err  = kv_q4_attn::rel_exact_err(t);
+            run.rel_f32  = t->op_params[0] == GGML_PREC_F32_PEDANTIC; // ggml_prec_set_acc
+            run.rel_read = t;
+            return true;
+        }
+        if (!ask) {
+            // an attention op that was asked for: read it with its inputs and go on
+            run.attn_read = kv_q4_attn::read(t);
+            run.op_read   = t;
+            if (t->op == GGML_OP_FLASH_ATTN_EXT_BANDED && run.rel_read != nullptr && (t->src[6] == run.rel_read || t->src[6]->view_src == run.rel_read)) {
+                run.attn_read.rel_err = run.rel_err;
+                run.attn_read.rel_f32 = run.rel_f32;
+            }
+            run.rel_read = nullptr;
+            return true;
+        }
+        if (is_rel || t->op == GGML_OP_FLASH_ATTN_EXT_BANDED || t->op == GGML_OP_FLASH_ATTN_EXT) {
+            run.n_banded += t->op == GGML_OP_FLASH_ATTN_EXT_BANDED;
+            run.n_dense  += t->op == GGML_OP_FLASH_ATTN_EXT;
+            return true;
+        }
+        if (t->type == GGML_TYPE_F32 && kv_q4_run::is_attn_out(t)) {
+            // the name of the output of that op: a view of it
+            kv_q4_run::batch_t & batch = run.batches.back();
+            const std::string    layer = t->name + strlen("kqv_out-");
+            if (run.op_read == nullptr || t->view_src != run.op_read || batch.attn.count(layer) != 0) {
+                run.error = std::string(t->name) + " is not the output of one attention op";
+            } else {
+                batch.attn[layer] = std::move(run.attn_read);
+                batch.attn_layers.push_back(layer);
+            }
+            run.op_read = nullptr;
+        }
+        return false;
+    };
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    common_batch batch(lctx.get());
+    for (uint32_t pos = 0; pos < n_prompt; pos++) {
+        batch.add(tokens[pos], pos, 0, false);
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+    if (n_hole > 0) {
+        const llama_pos p0 = n_prompt/3;
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, p0, p0 + n_hole)) {
+            throw std::runtime_error("failed to remove tokens");
+        }
+        llama_memory_seq_add(llama_get_memory(lctx.get()), 0, p0 + n_hole, -1, -(llama_pos) n_hole);
+    }
+
+    run.generating = true;
+    for (uint32_t i0 = n_prompt; i0 < tokens.size(); i0 += n_batch) {
+        const uint32_t n = std::min<uint32_t>(n_batch, tokens.size() - i0);
+        run.batches.emplace_back();
+        batch.clear();
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[i0 + i], i0 + i - n_hole, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        if (!run.error.empty()) {
+            throw std::runtime_error(run.error);
+        }
+        kv_q4_run::batch_t & cur = run.batches.back();
+        for (uint32_t i = 0; i < n; i++) {
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+            cur.logits.insert(cur.logits.end(), logits_ith, logits_ith + n_vocab);
+        }
+
+        size_t n_bytes = 0;
+        for (ggml_tensor * t : llama_memory_get_tensors(llama_get_memory(lctx.get()))) {
+            std::vector<uint8_t> & data = cur.memory[ggml_get_name(t)];
+            data.resize(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, data.data(), 0, data.size());
+            if (ggml_is_quantized(t->type)) {
+                n_bytes += data.size();
+            }
+            if (sync != nullptr && run.batches.size() <= sync->batches.size()) {
+                const kv_q4_run::memory_t & memory = sync->batches[run.batches.size() - 1].memory;
+                const auto it = memory.find(ggml_get_name(t));
+                if (it != memory.end() && it->second.size() == data.size()) {
+                    ggml_backend_tensor_set(t, it->second.data(), 0, it->second.size());
+                }
+            }
+        }
+        run.n_bytes_token = n_bytes/llama_n_ctx(lctx.get()) + 1;
+    }
+    run.generating = false;
+    return run;
+}
+
+// Inkling 2 with q4_0 K and V, heads of size 128 and 3 Q heads per K/V head, on CUDA or on the CPU:
+// a ubatch of 4 tokens takes the banded attention in every layer when the F16 copy of the cache, which the dense attention makes on
+// CUDA, is over LLAMA_INKLING_DENSE_COPY_MAX_MIB. This is a choice for layers on CUDA. On the CPU it is made with
+// LLAMA_INKLING_AS_CUDA, which tests the graph without a CUDA device.
+// The banded path must give what the dense one gives, batch by batch over one reused graph, with the cells in the order of the
+// positions and also after a hole and a context shift (the banded attention then takes the positions of the cells).
+//
+// The paths are compared over the last tokens, after a prompt that fills the memory in the same way for both. Their outputs are
+// not compared with each other: the kernels do not round alike (kv_q4_attn), and a q4_0 store turns a difference of the last bits
+// into a whole quantization step now and then (in a quant, or in the scale of a block), which moves the logits by up to 5e-4,
+// more than a missing sink does. Each attention op is compared with its exact value instead, the value that its own inputs give in
+// double precision (kv_q4_attn):
+// - a banded op must give its exact value to nmse_kernel: the kernel computes what the graph asked for
+// - the bias of a banded op, the product of the table and Rcur, must be asked to be exact FP32 and be the product in double to
+//   rel_max. LLAMA_INKLING_BANDED_BIAS_TF32=n takes the request from batches of n tokens or more: then it must not be asked,
+//   and on CUDA, where cuBLAS takes it with TF32, it is only printed and the exact values below get a sanity limit
+// - the two ops of a layer must take the same cells, whatever the values are
+// - if the K and V of the layer and of the layers that ran before it in the batch have the same bytes in both runs, the two ops
+//   must have the same mask + bias - sink in each cell to bias_max. And if the outputs of the layers before it are also the same to
+//   nmse_close, so that the two ops got their inputs from the same values, their exact values must agree to nmse_exact: the graphs
+//   asked for the same attention. The first banded attention of every batch must qualify: before it both graphs run the same ops on
+//   the same bytes, on CUDA too. The later ones may not, a rounding difference can change a quant of their K and V
+// - the logits must match to nmse_logits, nmse_logits_q or nmse_logits_cuda. On the CPU that is below what a bias at a wrong distance
+//   gives, on CUDA only a backstop for larger errors: the checks above find a wrong distance there
+// - after each batch the banded run takes the memory of the dense one, so that every batch starts from the same bytes
+// returns what is wrong, empty if nothing
+static std::string check_kv_q4(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool verbose) {
+    const char * env_as_cuda = "LLAMA_INKLING_AS_CUDA";
+    const char * env_copy    = "LLAMA_INKLING_DENSE_COPY_MAX_MIB";
+    // the user chose the paths
+    for (const char * name : { env_as_cuda, env_copy, "LLAMA_INKLING_DENSE_NMAX", "LLAMA_INKLING_DENSE_KV_MAX", "LLAMA_INKLING_BANDED_POS" }) {
+        if (getenv(name) != nullptr) {
+            LOG("\ncheck_kv_q4: skipped, %s is set and chooses the attention paths\n", name);
+            return "";
+        }
+    }
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, false, true);
+    // a large bias and large sinks, so that the logits show them too
+    llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 400.0f, 16.0f);
+
+    // the visits of all layers, see get_gguf_ctx
+    const int n_visit = arch == LLM_ARCH_INKLING2_LOOP ? 6 : looped ? 4 : 3;
+
+    // The test model: K.Q is below 0.01, the bias is within 5 and the sinks within 10 or so, and the attention is spread over many
+    // cells. An error e in a logit or a sink then moves the output by about e^2 (NMSE).
+    //
+    // The exact values of two ops that got the same inputs up to rounding: 7e-12 or less (CPU, 9000 ops of 72 runs). Where the
+    // outputs before them differ by more than that rounding, they differ by up to 5 times as much. A wrong graph: 2e-5 or more
+    // without the sinks (the weakest one found), more than 1 with the bias at the next distance or with cell positions that are
+    // off by one
+    const double nmse_exact  = 1e-7;
+    // the same if the bias of one of them is a cuBLAS product with TF32, off by 2e-3 to 5e-3 (rel_max): a sanity limit
+    const double nmse_tf32   = 1e-3;
+    const double nmse_close  = 1e-11;
+    // A banded op against its exact value. The CPU kernel: 4e-11 or less, it quantizes Q to 8 bits. The CUDA decode kernel sums in
+    // FP32 with Q as it is. A kernel that drops the bias of one distance: 5e-7 or more
+    const double nmse_kernel = 1e-8;
+    // A dense op against its exact value, or a banded one that GGML_CUDA_BANDED_NO_VEC gives to a kernel with an F16 copy: only a
+    // sanity limit. The dense CUDA kernel for several queries sums in half precision: 5e-7 to 9e-7 measured on an RTX 4070
+    const double nmse_dense  = 1e-2;
+    // mask + bias - sink of a cell, with the same K and V: 5e-5 or less (CPU), and it follows the outputs before it, which the
+    // half precision above moves by 1e-3 of their size. Without the sinks, or with the bias at the next distance: 4 or more
+    const double bias_max    = 0.5;
+    // The bias product of a banded op against the product in double, for a bias within 15 or so: 3e-6 or less in FP32 (CPU),
+    // 2e-3 to 5e-3 with TF32 (RTX 4070, cuBLAS, a table of 16 rows and 6 heads)
+    const double rel_max     = 1e-4;
+    // The logits of a batch. A bias at the next distance moves them by 5e-3 to 0.7. On the CPU: 6e-12 or less if the batch stored
+    // the same K and V in both runs, and up to 3e-5 if a rounding difference changed some quants. On CUDA such quants moved them
+    // by up to 5e-4 (RTX 4070, without the memory of the dense run after each batch), and the dense kernel sums in half precision:
+    // that limit is above the smallest effect of a wrong distance
+    const double nmse_logits      = 1e-8;
+    const double nmse_logits_q    = 1e-3;
+    const double nmse_logits_cuda = 3e-2;
+
+    // the prompt, in ubatches of 64 and 56 tokens that none of the variables below changes
+    const uint32_t n_prompt = tokens.size() - 8;
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    // no request for an exact bias product of the banded attention in batches of this many tokens or more (0: none), see
+    // inkling2_banded_bias_tf32
+    const char * env_rel_tf32 = getenv("LLAMA_INKLING_BANDED_BIAS_TF32");
+    const int    rel_tf32_min = env_rel_tf32 != nullptr ? std::max(0, atoi(env_rel_tf32)) : 0;
+
+    if (!cuda) {
+        // layers that are not on CUDA do not take its choices. The dense attention makes no F16 copy there, so no limit of the copy
+        // turns the banded attention on
+        {
+            const env_guard guard(env_copy, "0");
+            const kv_q4_run run = run_kv_q4(model.get(), tokens, n_prompt, 4, 0, nullptr);
+            if (run.n_banded != 0 || run.n_dense != (int) run.batches.size()*n_visit) {
+                return "4 tokens on the CPU, no F16 copy: " + std::to_string(run.n_banded) + " banded and " + std::to_string(run.n_dense) +
+                    " dense attentions in " + std::to_string(run.batches.size()) + " batches, not 0 and " + std::to_string(n_visit) + " in each";
+            }
+        }
+        // and the bias product of the banded attention is asked to be exact, one matrix for all tokens, for a layer on CUDA only
+        const std::vector<llama_token> batch_tokens(tokens.begin(), tokens.begin() + 16);
+        for (const char * value : { (const char *) nullptr, "1" }) {
+            const env_guard guard(env_as_cuda, value);
+            const decode_trace trace      = trace_decode(model.get(), batch_tokens);
+            const int          n_banded   = std::count(trace.nodes.begin(), trace.nodes.end(), GGML_OP_FLASH_ATTN_EXT_BANDED);
+            const int          n_expected = value == nullptr || (rel_tf32_min > 0 && rel_tf32_min <= (int) batch_tokens.size()) ? 0 : n_visit;
+            if (n_banded != n_visit || trace.n_rel_exact != n_expected) {
+                return std::string("16 tokens on the CPU") + (value ? " with the choices of CUDA" : "") + ": " + std::to_string(n_banded) +
+                    " banded attentions and " + std::to_string(trace.n_rel_exact) + " exact bias products, not " + std::to_string(n_visit) +
+                    " and " + std::to_string(n_expected);
+            }
+        }
+    }
+
+    // the CPU makes the choices of CUDA
+    const env_guard as_cuda(env_as_cuda, cuda ? nullptr : "1");
+
+    // the banded attention without its decode kernel
+    const char * env_no_vec = getenv("GGML_CUDA_BANDED_NO_VEC");
+    const bool   no_vec     = cuda && env_no_vec != nullptr && atoi(env_no_vec) != 0;
+
+    if (verbose && rel_tf32_min > 0) {
+        LOG("\ncheck_kv_q4: LLAMA_INKLING_BANDED_BIAS_TF32 is set: from %d tokens on the bias product of the banded attention is not asked to be exact%s\n",
+                rel_tf32_min, cuda ? ", it is not checked and the exact values of two ops may differ by 1e-3" : "");
+    }
+
+    // without its fusion the bias table of the dense attention comes from cuBLAS with TF32 too, while the banded product stays exact
+    const bool dense_tf32 = cuda && !cuda_fuses_rel_bias();
+    if (dense_tf32) {
+        LOG("\ncheck_kv_q4: the fusion of the relative-position bias is off, so the bias of the dense attention has TF32 precision: "
+                "the exact values of two ops may differ by %.0e, not %.0e\n", nmse_tf32, nmse_exact);
+    }
+
+    // n_banded: the banded attentions of the graph of a batch
+    auto compare = [&](const std::string & name, const kv_q4_run & ref, const kv_q4_run & run, const int n_banded) -> std::string {
+        const int n_batches = run.batches.size();
+        if (run.n_banded != n_batches*n_banded || run.n_dense != n_batches*(n_visit - n_banded)) {
+            return name + ": " + std::to_string(run.n_banded) + " banded and " + std::to_string(run.n_dense) + " dense attentions in " +
+                std::to_string(n_batches) + " batches, not " + std::to_string(n_banded) + " and " + std::to_string(n_visit - n_banded) + " in each";
+        }
+        if (run.batches.size() != ref.batches.size()) {
+            return name + ": the runs do not have the same batches";
+        }
+        std::string err;
+        int    n_strict        = 0;
+        int    n_strict_banded = 0;
+        double d_exact_max     = 0.0;
+        double e_max[2]        = { 0.0, 0.0 }; // dense, banded
+        double rel_err_max     = 0.0;
+        for (int b = 0; b < n_batches; b++) {
+            const kv_q4_run::batch_t & x = ref.batches[b];
+            const kv_q4_run::batch_t & y = run.batches[b];
+            if (x.logits.size() != y.logits.size() || x.attn_layers != y.attn_layers || (int) y.attn_layers.size() != n_visit || (int) y.attn.size() != n_visit ||
+                    x.memory.size() != y.memory.size()) {
+                return name + ": the runs do not have the same logits, attention outputs or memory tensors";
+            }
+
+            // the bytes of the quantized K and V that differ after this batch: rounding changes a few of those that the batch
+            // stored, another store changes most of them
+            size_t n_diff = 0;
+            for (const auto & [tensor, data] : y.memory) {
+                const auto it = x.memory.find(tensor);
+                if (it == x.memory.end() || it->second.size() != data.size()) {
+                    return name + ": the runs do not have the same memory tensors";
+                }
+                for (size_t i = 0; i < data.size() && tensor.rfind("cache_r", 0) != 0; i++) {
+                    n_diff += data[i] != it->second[i];
+                }
+            }
+
+            const bool rel_tf32 = rel_tf32_min > 0 && y.logits.size()/n_vocab >= (size_t) rel_tf32_min;
+
+            // the attention ops, in the order they ran
+            bool same  = true; // the K and V of this layer and of those before it
+            bool close = true; // the outputs of the layers before it
+            bool first = true; // no banded attention before it in the batch
+            for (const std::string & layer : y.attn_layers) {
+                const auto it_x = x.attn.find(layer);
+                const auto it_y = y.attn.find(layer);
+                if (it_x == x.attn.end() || it_y == y.attn.end() || it_x->second.out.size() != it_y->second.out.size()) {
+                    return name + ": no attention output of layer " + layer;
+                }
+                const kv_q4_attn & ax = it_x->second;
+                const kv_q4_attn & ay = it_y->second;
+                if (ax.exact.size() != ax.out.size() || ay.exact.size() != ay.out.size() || ax.q.size() != ay.q.size() || ax.bias.size() != ay.bias.size()) {
+                    return name + ": an attention op of layer " + layer + " that the test cannot compute";
+                }
+                const double d_out   = nmse(ax.out, ay.out);
+                const double d_exact = nmse(ax.exact, ay.exact);
+                const double e_x     = nmse(ax.exact, ax.out);
+                const double e_y     = nmse(ay.exact, ay.out);
+                // the K and V of the layer after the batch, and as the two ops read them: nothing else writes them in the batch
+                const bool same_left = kv_q4_run::same_kv(x.memory, y.memory, layer);
+                const bool same_read = ax.kv_hash == ay.kv_hash;
+                same = same && same_left && same_read;
+                const bool compared = same && close;
+
+                // what the two ops got: the queries, and the mask with the bias and the sink of each cell
+                const double d_q         = nmse(ax.q, ay.q);
+                double       d_bias      = 0.0;
+                int          n_mask_diff = 0;
+                for (size_t i = 0; i < ax.bias.size(); i++) {
+                    if ((ax.bias[i] == -INFINITY) != (ay.bias[i] == -INFINITY)) {
+                        n_mask_diff++;
+                    } else if (ax.bias[i] != -INFINITY) {
+                        d_bias = std::max(d_bias, (double) fabsf(ax.bias[i] - ay.bias[i]));
+                    }
+                }
+
+                char buf[400];
+                // the NMSE of the outputs and of the exact values of the two runs and what their inputs differ by, then each op
+                // against its own exact value
+                snprintf(buf, sizeof(buf), ", batch %d, layer %s (%s): outputs %.2e, exact values %.2e (queries %.2e, mask + bias - sink off by up to %.2e, "
+                        "%d cells taken by one op only), off its exact value: the %s op of the reference %.2e, this op %.2e", b, layer.c_str(),
+                        ay.banded ? "banded" : "dense", d_out, d_exact, d_q, d_bias, n_mask_diff, ax.banded ? "banded" : "dense", e_x, e_y);
+                if (ay.rel_err >= 0.0) {
+                    snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), ", its bias product by up to %.2e", ay.rel_err);
+                    rel_err_max = std::max(rel_err_max, ay.rel_err);
+                }
+                if (verbose) {
+                    LOG("check_kv_q4: %s%s, K and V %s%s%s\n", name.c_str(), buf, same ? "the same" : "differ here or before",
+                            same_left != same_read ? same_left ? " (the same after the batch, not as the ops read them)" : " (the same as the ops read them, not after the batch)" : "",
+                            compared ? "" : same ? ", an output before it differs: the exact values are not compared" : ": the exact values are not compared");
+                }
+                e_max[ax.banded] = std::max(e_max[ax.banded], e_x);
+                e_max[ay.banded] = std::max(e_max[ay.banded], e_y);
+                if (n_mask_diff != 0 && err.empty()) {
+                    err = name + buf + ": the two ops do not take the same cells";
+                }
+                if (same && !(d_bias <= bias_max) && err.empty()) {
+                    err = name + buf + ": the two ops do not have the same bias and sinks";
+                }
+                if (ay.banded && err.empty()) {
+                    if (ay.rel_err < 0.0) {
+                        err = name + buf + ": no bias product of the banded attention that the test can compute";
+                    } else if (ay.rel_f32 == rel_tf32) {
+                        err = name + buf + ": the bias product of the banded attention is " + (rel_tf32 ? "" : "not ") + "asked to be exact FP32";
+                    } else if (!(cuda && rel_tf32) && !(ay.rel_err <= rel_max)) {
+                        err = name + buf + ": the bias product of the banded attention is not exact";
+                    }
+                }
+                if (compared) {
+                    n_strict++;
+                    n_strict_banded += ay.banded;
+                    d_exact_max = std::max(d_exact_max, d_exact);
+                    if (!(d_exact <= (dense_tf32 || (cuda && rel_tf32) ? nmse_tf32 : nmse_exact)) && err.empty()) {
+                        err = name + buf + ": the two ops did not get the same attention to compute";
+                    }
+                }
+                if (!(e_y <= (ay.banded && !no_vec ? nmse_kernel : nmse_dense)) && err.empty()) {
+                    err = name + buf + ": the " + (ay.banded ? "banded" : "dense") + " attention is not what its inputs give";
+                }
+                // up to the first banded attention both graphs are the same ops on the same bytes
+                if (ay.banded && first && !compared && err.empty()) {
+                    err = name + buf + ": the first banded attention of the batch was not compared, " +
+                        (same ? "an output before it differs" : "the K and V differ here or before");
+                }
+                first = first && !ay.banded;
+                close = close && d_out <= nmse_close;
+            }
+
+            const size_t n_stored = y.logits.size()/n_vocab*run.n_bytes_token;
+            if (n_diff > n_stored/8 && err.empty()) {
+                err = name + ", batch " + std::to_string(b) + ": " + std::to_string(n_diff) + " bytes of the K and V differ, of at most " +
+                    std::to_string(n_stored) + " that the batch stored";
+            }
+
+            const double nmse_val = nmse(x.logits, y.logits);
+            if (verbose) {
+                // and of each token of the batch
+                std::string per_token;
+                for (size_t i = 0; (i + 1)*n_vocab <= y.logits.size() && y.logits.size() > n_vocab; i++) {
+                    char buf[32];
+                    snprintf(buf, sizeof(buf), "%s%.2e", i ? " " : ", per token ", nmse(
+                            std::vector<float>(x.logits.begin() + i*n_vocab, x.logits.begin() + (i + 1)*n_vocab),
+                            std::vector<float>(y.logits.begin() + i*n_vocab, y.logits.begin() + (i + 1)*n_vocab)));
+                    per_token += buf;
+                }
+                LOG("check_kv_q4: %s, batch %d: logits NMSE %.2e%s, %zu bytes of the K and V differ\n", name.c_str(), b, nmse_val, per_token.c_str(), n_diff);
+            }
+            if (!(nmse_val <= (cuda ? nmse_logits_cuda : n_diff > 0 ? nmse_logits_q : nmse_logits)) && err.empty()) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), ", batch %d: logits NMSE %.2e", b, nmse_val);
+                err = name + buf;
+            }
+        }
+        if (verbose) {
+            LOG("check_kv_q4: %s: exact values of %d attention ops compared (at most %.2e), %d of them banded, of %d; "
+                    "off their exact values by at most: dense kernels %.2e, banded kernels %.2e, bias products of the banded ops %.2e\n",
+                    name.c_str(), n_strict, d_exact_max, n_strict_banded, n_batches*n_visit, e_max[0], e_max[1], rel_err_max);
+        }
+        return err;
+    };
+
+    if (verbose) {
+        LOG("\n");
+    }
+    for (const uint32_t n_hole : { 0, 16 }) {
+        const std::string layout = n_hole ? "a hole and a shift, " : "";
+
+        // 4 tokens: dense by default, the copy of 256 cells is small; no copy allowed: banded in every layer
+        kv_q4_run ref;
+        for (const char * copy_max : { (const char *) nullptr, "0" }) {
+            kv_q4_run run;
+            {
+                const env_guard guard(env_copy, copy_max);
+                run = run_kv_q4(model.get(), tokens, n_prompt, 4, n_hole, ref.batches.empty() ? nullptr : &ref);
+            }
+            if (ref.batches.empty()) {
+                ref = run;
+            }
+            const std::string err = compare(layout + (copy_max ? "4 tokens, no F16 copy" : "4 tokens"), ref, run, copy_max ? n_visit : 0);
+            if (!err.empty()) {
+                return err;
+            }
         }
     }
     return "";
@@ -2206,13 +2935,19 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             const std::string reg  = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dc.devs[0]));
                             const bool        cuda = reg == "CUDA";
 
-                            // what each check found
+                            const bool        info = verbosity >= LOG_LEVEL_INFO;
+
+                            // what each check found, all of them run
                             std::vector<std::string> errs;
                             auto add_err = [&](const std::string & name, const std::string & err) {
                                 if (!err.empty()) {
                                     errs.push_back(name + ": " + err);
                                 }
                             };
+                            if (cuda || reg == "CPU") {
+                                add_err("check_kv_q4", check_kv_q4(arch, looped, dc.devs, cuda, tokens, seed, stdev, info));
+                            }
+
                             // the relative-position bias of a dense attention on CUDA: one chain per visit, for one token and for two.
                             // Without a CUDA device: the CPU graph with the choices of CUDA has them, and has none without
                             const int n_visit = arch == LLM_ARCH_INKLING2_LOOP ? 6 : looped ? 4 : 3;
