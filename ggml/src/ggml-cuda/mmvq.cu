@@ -1918,9 +1918,16 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+static thread_local uint64_t mmvq_src1_reuses = 0;
+
+uint64_t ggml_cuda_mmvq_src1_reuses() {
+    return mmvq_src1_reuses;
+}
+
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
 static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
     if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
+        mmvq_src1_reuses++;
         return src1_q8_1_d;
     }
     const size_t  ts_src1     = ggml_type_size(src1->type);

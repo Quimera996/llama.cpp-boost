@@ -2,6 +2,7 @@
 
 #include "common-context.cuh"
 #include "ggml-backend-impl.h"
+#include "quantize-types.cuh"
 
 static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
@@ -37,6 +38,10 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// [TAG_CONVERT_SCRATCH] for a producer whose kernel has one thread per value, in the order of the values: the q8_1 blocks that
+// it must also write (quantize_q8_1_lane), without padding between the rows, or nullptr. Marks the rows as written
+block_q8_1 * ggml_cuda_convert_q8_1_dst(ggml_backend_cuda_context & ctx, const ggml_tensor * producer);
 
 // move MUL_MATs on one src1 together for MMVQ groups, return whether groups exist (called from graph_optimize)
 bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);

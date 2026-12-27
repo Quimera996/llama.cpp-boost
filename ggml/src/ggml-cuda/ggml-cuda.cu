@@ -4331,6 +4331,10 @@ static uint64_t ggml_backend_cuda_moe_vec_small_k_launches(ggml_backend_dev_t de
     return ggml_cuda_moe_vec_small_k_launches();
 }
 
+static uint64_t ggml_backend_cuda_mmvq_src1_reuses() {
+    return ggml_cuda_mmvq_src1_reuses();
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4358,6 +4362,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_vec_small_k_launches") == 0) {
         return (void *)ggml_backend_cuda_moe_vec_small_k_launches;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mmvq_src1_reuses") == 0) {
+        return (void *)ggml_backend_cuda_mmvq_src1_reuses;
     }
     return nullptr;
 }

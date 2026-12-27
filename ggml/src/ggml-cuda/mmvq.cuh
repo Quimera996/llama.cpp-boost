@@ -14,6 +14,9 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc);
 // For tests: how often the calling thread launched the one-warp layout, for MUL_MAT_ID (mul_mat_vec_q_moe_small_k) and for MUL_MAT.
 uint64_t ggml_cuda_moe_vec_small_k_launches();
 
+// For tests: how often the calling thread took the q8_1 rows of src1 from its producer, see [TAG_CONVERT_SCRATCH].
+uint64_t ggml_cuda_mmvq_src1_reuses();
+
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 

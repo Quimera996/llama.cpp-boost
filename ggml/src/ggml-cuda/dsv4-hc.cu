@@ -2,6 +2,8 @@
 #include "common-launch.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "fusion.cuh"
+#include "quantize.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -102,6 +104,7 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
+// convert: also write dst as q8_1 rows, see [TAG_CONVERT_SCRATCH]
 // affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
 template <bool gated, bool affine, typename T>
 static __global__ void dsv4_hc_pre(
@@ -123,7 +126,8 @@ static __global__ void dsv4_hc_pre(
         const float * w_scale_in,
         const float * w_base,
         float w_scale_out,
-        float w_bias_out) {
+        float w_bias_out,
+        block_q8_1 * convert) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -152,7 +156,12 @@ static __global__ void dsv4_hc_pre(
         sum += xv * wv;
     }
 
-    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+    const T res = ggml_cuda_cast<T>(scale * sum);
+    dst[i0*sd0 + it*sd1] = res;
+
+    if (convert) {
+        quantize_q8_1_lane(ggml_cuda_cast<float>(res), convert + ir/QK8_1, ir % QK8_1);
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -333,6 +342,8 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
     GGML_ASSERT(!(gated && affine));
 
+    block_q8_1 * convert = ggml_cuda_convert_q8_1_dst(ctx, dst);
+
     auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
@@ -342,7 +353,8 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             nbd0 / sizeof(T), nbd1 / sizeof(T),
             scale,
             affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
-            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
+            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f,
+            convert);
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {

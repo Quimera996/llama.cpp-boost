@@ -166,21 +166,23 @@ struct ggml_cuda_stream_context;
 struct ggml_cuda_internal_async;
 
 // [TAG_CONVERT_SCRATCH]
-// A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
+// A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL or UNARY -> MUL and of a gated DSV4_HC_PRE, for MMVQ).
 // graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
-// The producer sets the op_params of the scratch when it writes converted rows. They are cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
+// The producer sets the op_params of the scratch when it writes converted rows. The number of rows is cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
 enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_PITCH = 2, // values from one row to the next, with the padding
+    GGML_CUDA_CONVERT_PARAM_NE0   = 3, // the longest row of the producer and its readers, set by graph_optimize
 };
 
-// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
+// the convert scratch of a producer, or nullptr; only a MUL and a DSV4_HC_PRE can have one
 static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
-    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
+    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_DSV4_HC_PRE) || producer->extra == nullptr) {
         return nullptr;
     }
     ggml_tensor * scratch = (ggml_tensor *) producer->extra;
-    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a producer must be its convert scratch");
     return scratch;
 }
 
@@ -202,18 +204,19 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
-    // at the producer: nrows rows of type were written to the scratch
-    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+    // at the producer: nrows rows of type were written to the scratch, pitch values apart
+    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type, const int64_t pitch) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_PITCH, (int32_t) pitch);
         convert_written.push_back(scratch);
     }
 
     // at the end of graph_compute: the rows are not valid outside the call that wrote them
     void convert_scratch_clear() {
         for (ggml_tensor * scratch : convert_written) {
-            memset(scratch->op_params, 0, sizeof(scratch->op_params));
+            ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, 0);
         }
         convert_written.clear();
     }

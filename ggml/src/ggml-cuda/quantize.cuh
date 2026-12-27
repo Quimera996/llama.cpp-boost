@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-reduce.cuh"
 #include "quantize-types.cuh"
 
 #include <cstdint>
@@ -10,6 +11,26 @@
 
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
+
+// Writes the q8_1 block y from QK8_1 values, xi is the value of lane i. The lanes of the block call it together.
+static __device__ __forceinline__ void quantize_q8_1_lane(const float xi, block_q8_1 * y, const int i) {
+    float amax = fabsf(xi);
+
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+
+    y->qs[i] = q;
+
+    if (i > 0) {
+        return;
+    }
+
+    y->ds = make_half2(d, d * sum);
+}
 
 // x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
 

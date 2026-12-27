@@ -337,6 +337,7 @@ These environment variables turn off kernels and fusions, e.g. to compare speed 
 | `GGML_CUDA_DISABLE_FUSION` | all fusions |
 | `GGML_CUDA_DISABLE_MOE_VEC_SMALL_K` | the kernel for the expert matrices of one token with short rows (2 and 3 bit types, compute capability 8.9) |
 | `GGML_CUDA_DISABLE_MM_VEC_SMALL_K` | the same for other matrices with short rows (Q4_K, Q8_0) |
+| `GGML_CUDA_DISABLE_CONVERT_HC` | sharing the 8-bit rows of the hyper-connections between matrix multiplications |
 
 ### Peer Access
 
