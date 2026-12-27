@@ -30,7 +30,7 @@ The CUDA backend runs the gate and the update of a loop controller in two kernel
 
 ## Stacked attention projections
 
-For one token the q, gate, k, v, relative-position and sink projections of a layer are one matmul with up to three columns. The Q8_0 weights are moved together after loading, inside the memory they already have. Only on CUDA and Metal.
+For one token the q, gate, k, v, relative-position and sink projections of a layer are one matmul with up to three columns. The Q8_0 weights are moved together after loading, inside the memory they already have. Only on CUDA and Metal. If the types are mixed, each run of two or more neighbouring Q8_0 projections is one matmul.
 
 On NVIDIA cards with compute capability 10.0 and above (RTX 50) a single Q8_0 column is multiplied with F32 activations and three columns with activations rounded to 8 bits. There the stacked path is slightly less exact.
 

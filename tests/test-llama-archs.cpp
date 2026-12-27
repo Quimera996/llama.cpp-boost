@@ -184,7 +184,11 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
             tmp16[i] = ggml_fp32_to_fp16(tmp[i]);
         }
         ggml_backend_tensor_set(tensor, tmp16.data(), 0, ggml_nbytes(tensor));
-    } else if (tensor->type == GGML_TYPE_Q8_0) {
+    } else if (tensor->type == GGML_TYPE_BF16) {
+        std::vector<ggml_bf16_t> tmp16(tmp.size());
+        ggml_fp32_to_bf16_row(tmp.data(), tmp16.data(), tmp.size());
+        ggml_backend_tensor_set(tensor, tmp16.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K) {
         std::vector<uint8_t> tmp8(ggml_nbytes(tensor));
         ggml_quantize_chunk(tensor->type, tmp.data(), tmp8.data(), 0, ggml_nrows(tensor), tensor->ne[0], nullptr);
         ggml_backend_tensor_set(tensor, tmp8.data(), 0, tmp8.size());
@@ -275,10 +279,33 @@ struct kv_writer {
     }
 };
 
+// the types of the attention projections of an Inkling 2 test model
+enum attn_types {
+    ATTN_F32,
+    ATTN_Q8_0,
+    ATTN_MIXED, // as in the released files with mixed types: BF16 sinks, and in every layer one Q6_K weight
+};
+
+static const char * attn_types_name(const attn_types types) {
+    return types == ATTN_F32 ? "F32 projections" : types == ATTN_Q8_0 ? "Q8_0 projections" : "mixed projections";
+}
+
+// ATTN_MIXED leaves these neighbours in Q8_0 (blocks 1 and 3 have full attention): block 0 k, v, rel; block 1 q, gate, k, v;
+// block 2 q, gate and v, rel; block 3 k, v, rel
+static ggml_type get_attn_type(const attn_types types, const uint32_t il, const std::string & name) {
+    if (types != ATTN_MIXED) {
+        return types == ATTN_F32 ? GGML_TYPE_F32 : GGML_TYPE_Q8_0;
+    }
+    if (name == "attn_sink_proj") {
+        return GGML_TYPE_BF16;
+    }
+    return name == (il == 1 ? "attn_rel" : il == 2 ? "attn_k" : "attn_gate") ? GGML_TYPE_Q6_K : GGML_TYPE_Q8_0;
+}
+
 // looped: an inkling2 file in the earlier looped layout (one block per visit), loaded as inkling2_loop
-// q8_attn: Q8_0 attention projections (Inkling 2 only)
+// types: of the attention projections (Inkling 2 only)
 // gqa3: 6 heads of size 128 over 2 K/V heads, the head size and GQA ratio of Inkling 2 Mini, for the banded attention (Inkling 2 only)
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool looped = false, const bool q8_attn = false,
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool looped = false, const attn_types types = ATTN_F32,
         const bool gqa3 = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
@@ -364,7 +391,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_HRM_TEXT) {
         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
     } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-        n_embd  = gqa3 ? 768 : q8_attn ? 256 : 128; // CUDA pads the last row of a quantized weight to 512 values, as for the 2304 of the released model
+        n_embd  = gqa3 ? 768 : types != ATTN_F32 ? 256 : 128; // CUDA pads the last row of a quantized weight to 512 values, as for the 2304 of the released model
         n_head  = gqa3 ? 6 : 4;
         n_ff    = 24;
         n_layer = looped || arch == LLM_ARCH_INKLING2_LOOP ? 4 : 3; // looped: prelude, two visits of the core, coda
@@ -1009,11 +1036,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
 
-        if (q8_attn) {
-            t.type = GGML_TYPE_Q8_0;
+        if (types != ATTN_F32) {
             // the names of src/llama-arch.cpp (LLM_TENSOR_NAMES) as literals: the library does not export LLM_TN
             for (const char * name : { "attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "attn_rel", "attn_sink_proj",
                     "attn_k_conv_proj", "attn_v_conv_proj" }) {
+                t.type = get_attn_type(types, il, name);
                 ggml_format_name(&t, "blk.%" PRIu32 ".%s.weight", il, name);
                 gguf_add_tensor(ms.gguf_ctx, &t);
             }
@@ -1458,8 +1485,7 @@ static int count_loop_ctrl_chains(llama_model * model, const std::vector<llama_t
 
 // the CUDA backend fuses the relative-position bias of the dense attention only if its three nodes follow each other, views
 // included (ggml_cuda_try_fuse_rel_bias): count them. For a model on the CPU, as above
-static int count_rel_bias_chains(llama_model * model, const std::vector<llama_token> & tokens) {
-    const std::vector<ggml_op> nodes = trace_decode(model, tokens).nodes;
+static int count_rel_bias_chains(const std::vector<ggml_op> & nodes) {
     const std::vector<ggml_op> chain = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
 
     int n_chains = 0;
@@ -1559,7 +1585,8 @@ static bool cuda_fuses_rel_bias() {
 // the forms are those seen since they were reset: a context of the CUDA backend logs each form once
 struct inkling2_log {
     int  n_merged_ctrl   = -1;    // see llama_model_inkling2_loop::post_load_data
-    int  n_stacked_attn  = -1;    // see llama_model_inkling2::post_load_data
+    int  n_stacked_attn  = -1;    // the layers with stacked attention projections, see llama_model_inkling2::post_load_data
+    int  n_stacked_runs  = -1;    // and their stacks
     int  n_pass_msg      = 0;     // the layers whose messages are one mix, see llama_model_inkling2_loop::post_load_data
     int  loop_ctrl_fused = 0;     // see loop_ctrl_fused_form
     bool rel_bias_fused  = false; // the first relative-position bias (ggml_cuda_try_fuse_rel_bias)
@@ -1585,23 +1612,77 @@ static bool stacks_attn() {
     return !disable || atoi(disable) == 0;
 }
 
-// for a check with Q8_0 attention projections (q8_attn): the stack must be there on CUDA. The CPU has none (check_stacked_attn)
-static std::string check_is_stacked(const llm_arch arch, const bool cuda, const bool q8_attn, const int n_stacked) {
-    const int n_expected = !cuda || !q8_attn || !stacks_attn() ? 0 : arch == LLM_ARCH_INKLING2_LOOP ? 4 : 3;
-    return n_stacked == n_expected ? "" : std::to_string(n_stacked) + " layers stacked, not " + std::to_string(n_expected);
+// what the loader stacks where it stacks: runs of two or more neighbours in Q8_0. The matmuls are those of one token
+struct attn_stacks {
+    int n_layer  = 0; // the layers of the file with a stack
+    int n_run    = 0; // the stacks of these layers
+    int n_matmul = 0; // the matmuls of a stack, over the visits of the layers
+    int n_single = 0; // the matmuls of a single projection
+};
+
+// split: the K projection of block 1 is in another buffer
+static attn_stacks expected_attn_stacks(const llm_arch arch, const bool looped, const attn_types types, const bool split = false) {
+    // the layers of the file and their visits, see get_gguf_ctx: those after the first layer have the later visits
+    const int n_layer = arch == LLM_ARCH_INKLING2_LOOP ? 4 : 3;
+    const int n_visit = arch == LLM_ARCH_INKLING2_LOOP ? 6 : looped ? 4 : 3;
+    // a later visit has the three inputs as one tensor only with merged loop controls
+    const char * no_merged_ctrl = getenv("LLAMA_MERGED_CTRL_DISABLE");
+    const bool   later_kv       = !no_merged_ctrl || atoi(no_merged_ctrl) == 0;
+
+    attn_stacks res;
+    for (int il = 0; il < n_layer; ++il) {
+        const bool later = il >= 1 && il <= n_visit - n_layer;
+        int  n_run  = 0;
+        int  len    = 0;
+        bool has_kv = false;
+        auto end_run = [&]() {
+            n_run += len > 1;
+            for (int visit = 0; visit < (later ? 2 : 1); ++visit) {
+                const bool stacked = len > 1 && (visit == 0 || later_kv || !has_kv);
+                res.n_matmul += stacked;
+                res.n_single += stacked ? 0 : len;
+            }
+            len    = 0;
+            has_kv = false;
+        };
+        for (const std::string name : { "attn_q", "attn_gate", "attn_k", "attn_v", "attn_rel", "attn_sink_proj" }) {
+            const bool separate = get_attn_type(types, il, name) != GGML_TYPE_Q8_0 || (split && il == 1 && name == "attn_k");
+            if (separate) {
+                end_run();
+            }
+            len++;
+            has_kv |= name == "attn_k" || name == "attn_v";
+            if (separate) {
+                end_run();
+            }
+        }
+        end_run();
+        res.n_run   += n_run;
+        res.n_layer += n_run > 0;
+    }
+    return res;
+}
+
+// the stacks must be there on CUDA. The CPU has none (check_stacked_attn)
+static std::string check_is_stacked(const llm_arch arch, const bool looped, const bool cuda, const attn_types types, const inkling2_log & log) {
+    const attn_stacks expected = cuda && stacks_attn() ? expected_attn_stacks(arch, looped, types) : attn_stacks{};
+    return log.n_stacked_attn == expected.n_layer && log.n_stacked_runs == expected.n_run ? "" :
+        std::to_string(log.n_stacked_attn) + " layers stacked in " + std::to_string(log.n_stacked_runs) + " runs, not " +
+        std::to_string(expected.n_layer) + " in " + std::to_string(expected.n_run);
 }
 
 // Inkling 2 with Q8_0 attention projections: on CUDA and Metal the loader stacks those of a layer (llama_model_inkling2::post_load_data)
-// and a single token takes one matmul for the six. n_stacked: set by the log callback at each load. Returns what is wrong, empty if nothing
+// and a single token takes one matmul for the six, or for each run of neighbours in Q8_0 (types: ATTN_MIXED). log: filled by the log
+// callback at each load. Returns what is wrong, empty if nothing
 // The logits do not show a projection that is read from the wrong column or row of the stack (the test model attends almost
 // evenly, whatever Q and K are), so the projections that the graph names are compared too
 static std::string check_stacked_attn(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
-        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, int & n_stacked, const bool verbose) {
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const attn_types types, inkling2_log & log, const bool verbose) {
     const char * env = "LLAMA_STACKED_ATTN_DISABLE";
     if (getenv(env) != nullptr) {
         return "";
     }
-    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, true);
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, types);
 
     // the layers of the file and their visits, see get_gguf_ctx
     const int n_layer = arch == LLM_ARCH_INKLING2_LOOP ? 4 : 3;
@@ -1625,17 +1706,22 @@ static std::string check_stacked_attn(const llm_arch arch, const bool looped, co
     for (const int mode : { SEPARATE, STACKED, SPLIT }) {
         const std::string name = mode == SEPARATE ? "separate" : mode == STACKED ? "stacked" : "split";
 
-        n_stacked = -1;
+        log.n_stacked_attn = -1;
+        log.n_stacked_runs = -1;
         std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx;
         {
             const env_guard guard(env, mode == SEPARATE ? "1" : nullptr);
             model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, false, mode == SPLIT ? split_overrides : nullptr);
         }
 
-        // split: a weight of block 1 (full attention, looped) in another buffer, the block keeps its separate matmuls
-        const int n_expected = mode == SEPARATE ? 0 : mode == STACKED ? n_layer : n_layer - 1;
-        if (n_stacked != n_expected) {
-            return name + ": " + std::to_string(n_stacked) + " layers stacked, not " + std::to_string(n_expected);
+        // split: a weight of block 1 (full attention, looped) in another buffer ends the run before it
+        attn_stacks expected = expected_attn_stacks(arch, looped, types, mode == SPLIT);
+        if (mode == SEPARATE) {
+            expected = { 0, 0, 0, 6*n_visit };
+        }
+        if (log.n_stacked_attn != expected.n_layer || log.n_stacked_runs != expected.n_run) {
+            return name + ": " + std::to_string(log.n_stacked_attn) + " layers stacked in " + std::to_string(log.n_stacked_runs) + " runs, not " +
+                std::to_string(expected.n_layer) + " in " + std::to_string(expected.n_run);
         }
 
         const std::vector<float> batch  = get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens);
@@ -1654,7 +1740,7 @@ static std::string check_stacked_attn(const llm_arch arch, const bool looped, co
             const double nmse_q0 = nmse(trace.q0_ref, trace.q0);
             coarse_stack = cuda && nmse_q0 < 1e-9;
             if (verbose) {
-                LOG("\ncheck_stacked_attn: one Q8_0 column against F32 activations: NMSE %.2e, %s\n", nmse_q0,
+                LOG("\ncheck_stacked_attn: %s, one Q8_0 column against F32 activations: NMSE %.2e, %s\n", attn_types_name(types), nmse_q0,
                         coarse_stack ? "a stack of three columns is coarser" : cuda ? "a stack is the same computation" : "not CUDA");
             }
         }
@@ -1692,14 +1778,12 @@ static std::string check_stacked_attn(const llm_arch arch, const bool looped, co
             return name + ", " + proj_worst + buf;
         }
 
-        // the matmuls of the graph: one per visit of a stacked layer, six per visit of another
+        // the matmuls of the graph: one per visit for each run and for each other projection
         int n_matmul_stack    = 0;
         int n_matmul_separate = 0;
-        int n_blk1            = 0;
         for (const std::string & weight : trace_decode(model_and_ctx.first.get(), { tokens[0] }).weights) {
             if (weight.find(".attn_proj.merged") != std::string::npos) {
                 n_matmul_stack++;
-                n_blk1 += weight.rfind("blk.1.", 0) == 0;
             }
             for (const char * name : { "attn_q", "attn_gate", "attn_k", "attn_v", "attn_rel", "attn_sink_proj" }) {
                 for (int il = 0; il < n_layer; ++il) {
@@ -1707,14 +1791,9 @@ static std::string check_stacked_attn(const llm_arch arch, const bool looped, co
                 }
             }
         }
-        // the later visits of the looped layers have three inputs as one tensor only with merged loop controls
-        const char * no_merged_ctrl = getenv("LLAMA_MERGED_CTRL_DISABLE");
-        const int n_visit_later = no_merged_ctrl && atoi(no_merged_ctrl) != 0 ? 0 : n_visit - n_layer;
-        const int n_visit_blk1  = n_visit_later > 0 ? 2 : 1;
-        const int n_visit_stack = mode == SEPARATE ? 0 : n_layer + n_visit_later - (mode == STACKED ? 0 : n_visit_blk1);
-        if (n_matmul_stack != n_visit_stack || n_matmul_separate != 6*(n_visit - n_visit_stack) || (mode == SPLIT && n_blk1 != 0)) {
+        if (n_matmul_stack != expected.n_matmul || n_matmul_separate != expected.n_single) {
             return name + ": " + std::to_string(n_matmul_stack) + " stacked and " + std::to_string(n_matmul_separate) + " separate matmuls, not " +
-                std::to_string(n_visit_stack) + " and " + std::to_string(6*(n_visit - n_visit_stack));
+                std::to_string(expected.n_matmul) + " and " + std::to_string(expected.n_single);
         }
     }
     return "";
@@ -2168,7 +2247,7 @@ static std::string check_kv_q4(const llm_arch arch, const bool looped, const std
             return "";
         }
     }
-    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, false, true);
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, ATTN_F32, true);
     // a large bias and large sinks, so that the logits show them too
     llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 400.0f, 16.0f);
 
@@ -2652,19 +2731,20 @@ static kv_qpos_run run_kv_qpos(llama_model * model, const std::vector<llama_toke
 }
 
 // returns what is wrong, empty if nothing
-// q8_attn: with Q8_0 attention projections, which are stacked on CUDA. n_stacked: set by the log callback at each load
+// types: of the attention projections, whose Q8_0 weights are stacked on CUDA. log: filled by the log callback at each load
 static std::string check_kv_qpos(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
-        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool q8_attn, int & n_stacked, const bool verbose) {
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const attn_types types, inkling2_log & log, const bool verbose) {
     for (const char * name : { "LLAMA_INKLING_BANDED_Q4_MIN_KV", "LLAMA_INKLING_AS_CUDA", "LLAMA_INKLING_BANDED_POS", "LLAMA_INKLING_BANDED_CAUSAL" }) {
         if (getenv(name) != nullptr) {
             LOG("\ncheck_kv_qpos: skipped, %s is set and chooses the attention paths\n", name);
             return "";
         }
     }
-    n_stacked = -1;
-    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, q8_attn, true);
+    log.n_stacked_attn = -1;
+    log.n_stacked_runs = -1;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, types, true);
     llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, nullptr, 400.0f, 16.0f);
-    const std::string err_stack = check_is_stacked(arch, cuda, q8_attn, n_stacked);
+    const std::string err_stack = check_is_stacked(arch, looped, cuda, types, log);
     if (!err_stack.empty()) {
         return err_stack;
     }
@@ -2715,7 +2795,7 @@ static std::string check_kv_qpos(const llm_arch arch, const bool looped, const s
         }
     }
     if (verbose) {
-        LOG("check_kv_qpos: %s, %zu steps, forms %s: logits NMSE at most %.2e, %d graphs reused\n", q8_attn ? "Q8_0 projections" : "F32 projections",
+        LOG("check_kv_qpos: %s, %zu steps, forms %s: logits NMSE at most %.2e, %d graphs reused\n", attn_types_name(types),
                 run.logits.size(), run.forms.c_str(), nmse_run, run.n_reused);
     }
     return "";
@@ -2989,7 +3069,8 @@ static int expected_depth_mix_fused(const bool has_odd) {
 
 // Inkling 2 with rotated q4_0 K and V: the CUDA backend clips, normalizes, rotates and stores the Q, K and V of one token in one kernel
 // (ggml_cuda_match_kv_store), which must leave the bytes of the separate kernels in the cache.
-// - the graph with the choices of CUDA must have the ops of that chain one after the other, once per visit
+// - the graph with the choices of CUDA must have the ops of that chain one after the other, once per visit, and those of the
+//   relative-position bias
 // - on CUDA: the same tokens with and without the fusion must give the same bytes in the whole memory after each token. The graph is
 //   reused, so a cache row that a captured kernel keeps from an earlier token shows too
 // - and the same logits to nmse_logits. Not the same bits: the fusion keeps the inputs of Q allocated for longer, which can move other
@@ -2998,13 +3079,13 @@ static int expected_depth_mix_fused(const bool has_odd) {
 // The same bytes are asked on compute capability 8.9 only, where they were measured. On another card the compiler may round in another way
 // (kv-store.cu), so there an eighth of the bytes stored so far may differ, as in check_kv_q4, and the logits by its nmse_logits_q
 //
-// q8_attn: with Q8_0 attention projections, the combination that the released model runs with: on CUDA a decode step then has the stack of
-// the projections, the K/V store, the dense and the banded attention, the latter with the position of the query, the loop controllers and
+// types: with Q8_0 or mixed attention projections, the combinations that the released models run with: on CUDA a decode step then has the
+// stacks of the projections, the K/V store, the dense and the banded attention, the latter with the position of the query, the loop controllers and
 // the depth mixes in one graph, and the log of the run with the K/V store must show all of them. Every batch has one token, so that no
 // form comes from a larger one
 // log: filled by the log callback. Returns what is wrong, empty if nothing
 static std::string check_kv_store(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
-        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool q8_attn, inkling2_log & log, const bool verbose) {
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const attn_types types, inkling2_log & log, const bool verbose) {
     const char * env_min_kv  = "LLAMA_INKLING_BANDED_Q4_MIN_KV";
     const char * env_as_cuda = "LLAMA_INKLING_AS_CUDA";
     const char * env_disable = "GGML_CUDA_DISABLE_KV_STORE_FUSION";
@@ -3015,7 +3096,7 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
         }
     }
     // the other parts of the combination, unless the user turned one off
-    bool combined = q8_attn;
+    bool combined = types != ATTN_F32;
     for (const char * name : { "LLAMA_STACKED_ATTN_DISABLE", "LLAMA_MERGED_CTRL_DISABLE", "LLAMA_MERGED_LOOP_MSG_DISABLE", "LLAMA_DEPTH_MIX_REUSE_DISABLE",
             "LLAMA_KV_QPOS_DISABLE", "LLAMA_INKLING_BANDED_POS", "LLAMA_INKLING_BANDED_CAUSAL", "GGML_CUDA_BANDED_NO_VEC", "GGML_CUDA_DISABLE_LOOP_CTRL_FUSION",
             "GGML_CUDA_DISABLE_REL_BIAS_FUSION", "GGML_CUDA_DISABLE_INKLING2_MIX_FUSION" }) {
@@ -3027,10 +3108,11 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
     const env_guard as_cuda(env_as_cuda, cuda ? nullptr : "1");
 
     log.n_stacked_attn = -1;
+    log.n_stacked_runs = -1;
     log.n_pass_msg     = 0;
-    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, q8_attn, true);
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, types, true);
     llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER);
-    const std::string err_stack = check_is_stacked(arch, cuda, q8_attn, log.n_stacked_attn);
+    const std::string err_stack = check_is_stacked(arch, looped, cuda, types, log);
     if (!err_stack.empty()) {
         return err_stack;
     }
@@ -3048,7 +3130,7 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
     // the CPU). A bias at the next distance moves them by 5e-3 or more
     const bool   same_bytes  = cuda && cuda_compute_capability(devs[0]) == 890;
     // with Q8_0 projections a rounding difference can also move an 8-bit activation by a step
-    const double nmse_logits = !same_bytes ? 1e-3 : q8_attn ? 1e-6 : 1e-8;
+    const double nmse_logits = !same_bytes ? 1e-3 : types != ATTN_F32 ? 1e-6 : 1e-8;
     const char * layout_note = ". If only this fails and KV_STORE of test-backend-ops passes: the fusion changes the layout of the compute "
         "buffer, and other fusions (L2 clip, short convolution, loop control) choose their kernels by overlap, which changes the rounding";
 
@@ -3063,11 +3145,18 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
         if (combined) {
             const int n_stack = std::count_if(trace.merged.begin(), trace.merged.end(), [](const std::string & weight) {
                 return weight.find(".attn_proj.merged") != std::string::npos; });
-            if (n_stack != (cuda ? n_visit : 0) || trace.n_q_pos != (banded ? n_full : 0)) {
+            const int n_stack_expected = cuda ? expected_attn_stacks(arch, looped, types).n_matmul : 0;
+            if (n_stack != n_stack_expected || trace.n_q_pos != (banded ? n_full : 0)) {
                 return name + ": " + std::to_string(n_stack) + " stacked matmuls and " + std::to_string(trace.n_q_pos) +
-                    " banded attentions with the position of the query only, not " + std::to_string(cuda ? n_visit : 0) + " and " +
+                    " banded attentions with the position of the query only, not " + std::to_string(n_stack_expected) + " and " +
                     std::to_string(banded ? n_full : 0);
             }
+        }
+        // the dense attentions, whose bias is fused too
+        const int n_bias          = count_rel_bias_chains(trace.nodes);
+        const int n_bias_expected = banded ? n_visit - n_full : n_visit;
+        if (n_bias != n_bias_expected) {
+            return name + ": " + std::to_string(n_bias) + " relative-position bias chains, not " + std::to_string(n_bias_expected);
         }
         for (const bool factor : { false, true }) {
             std::vector<std::string> chain = { "MUL", "L2_NORM", "SCALE", "MUL_MAT", "L2_NORM", "SCALE", "MUL_MAT", "RMS_NORM", "MUL_MAT", "SET_ROWS", "SET_ROWS" };
@@ -3113,12 +3202,12 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
                 throw std::runtime_error("failed to create llama context");
             }
             const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-            const size_t   n_prompt = q8_attn ? 1 : tokens.size()/2;
-            const size_t   n_end    = q8_attn ? tokens.size()/2 : tokens.size();
+            const size_t   n_prompt = types != ATTN_F32 ? 1 : tokens.size()/2;
+            const size_t   n_end    = types != ATTN_F32 ? tokens.size()/2 : tokens.size();
 
             common_batch batch(lctx.get());
             for (size_t pos = 0; pos < n_prompt; pos++) {
-                batch.add(tokens[pos], pos, 0, q8_attn);
+                batch.add(tokens[pos], pos, 0, types != ATTN_F32);
             }
             for (size_t pos = n_prompt; ; pos++) {
                 if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
@@ -3196,7 +3285,7 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
         }
         if (verbose) {
             LOG("check_kv_store: %s, %s: %zu tokens, %s memory with and without the fusion, logits NMSE at most %.2e\n",
-                    q8_attn ? "Q8_0 projections" : "F32 projections", name.c_str(), runs[1].size(), same_bytes ? "the same" : "nearly the same", nmse_max);
+                    attn_types_name(types), name.c_str(), runs[1].size(), same_bytes ? "the same" : "nearly the same", nmse_max);
         }
     }
     return "";
@@ -3210,10 +3299,10 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
 // - each part must leave the logits as they are without it
 // - on CUDA: the forms in the log, and none that was found but not fused
 // - without the choices of CUDA the queries of the messages are not merged in host memory
-// q8_attn: with Q8_0 attention projections, which are stacked on CUDA. log: filled by the log callback
+// types: of the attention projections, whose Q8_0 weights are stacked on CUDA. log: filled by the log callback
 // Returns what is wrong, empty if nothing
 static std::string check_depth_mix(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
-        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool q8_attn, inkling2_log & log, const bool verbose) {
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const attn_types types, inkling2_log & log, const bool verbose) {
     const char * env_msg   = "LLAMA_MERGED_LOOP_MSG_DISABLE";
     const char * env_reuse = "LLAMA_DEPTH_MIX_REUSE_DISABLE";
     const char * env_fuse  = "GGML_CUDA_DISABLE_INKLING2_MIX_FUSION";
@@ -3224,7 +3313,7 @@ static std::string check_depth_mix(const llm_arch arch, const bool looped, const
         }
     }
     // heads of 128 values: CUDA has no flash attention with a relative bias for the heads of 32 values of the smaller model
-    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, q8_attn, true);
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, types, true);
     if (!cuda) {
         log.n_pass_msg = 0;
         get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER);
@@ -3259,7 +3348,7 @@ static std::string check_depth_mix(const llm_arch arch, const bool looped, const
     // messages of another layer move the logits by more than that
     // Q8_0 projections: a last bit that differs can move an 8-bit activation by a step, so the limit is higher there on CUDA (8e-5 is
     // common). The run with F32 projections is the strict one
-    const double nmse_max = !cuda ? 1e-10 : q8_attn ? 3e-4 : 1e-5;
+    const double nmse_max = !cuda ? 1e-10 : types != ATTN_F32 ? 3e-4 : 1e-5;
 
     std::vector<float> ref;
     for (const config & c : configs) {
@@ -3269,10 +3358,11 @@ static std::string check_depth_mix(const llm_arch arch, const bool looped, const
         const std::string name = c.name;
 
         log.n_stacked_attn = -1;
+        log.n_stacked_runs = -1;
         log.n_pass_msg     = 0;
         llama_model_ptr   model      = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER);
         const int         n_pass_msg = log.n_pass_msg;
-        const std::string err_stack  = check_is_stacked(arch, cuda, q8_attn, log.n_stacked_attn);
+        const std::string err_stack  = check_is_stacked(arch, looped, cuda, types, log);
         if (!err_stack.empty()) {
             return name + ": " + err_stack;
         }
@@ -3332,7 +3422,7 @@ static std::string check_depth_mix(const llm_arch arch, const bool looped, const
             return name + buf;
         }
         if (verbose) {
-            LOG("check_depth_mix: %s, %s: logits NMSE %.2e\n", q8_attn ? "Q8_0 projections" : "F32 projections", c.name, err);
+            LOG("check_depth_mix: %s, %s: logits NMSE %.2e\n", attn_types_name(types), c.name, err);
         }
     }
     return "";
@@ -3356,7 +3446,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
         user_data_t * ud = (user_data_t *) user_data;
         sscanf(text, "post_load_data: merged %d loop controls", &ud->n_merged_ctrl);
-        sscanf(text, "post_load_data: stacked the attention projections of %d layers", &ud->n_stacked_attn);
+        sscanf(text, "post_load_data: stacked the attention projections of %d layers in %d runs", &ud->n_stacked_attn, &ud->n_stacked_runs);
         ud->loop_ctrl_fused |= parse_loop_ctrl_fused(text);
         ud->rel_bias_fused  |= strstr(text, "relative-position bias fused") != nullptr;
         ud->kernel_q4       |= strstr(text, "banded decode kernel, K q4_0, V q4_0, 1 queries") != nullptr;
@@ -3658,10 +3748,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && dc.devs.size() == 1 && !dc.host_experts) {
                             const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dc.devs[0]));
-                            const std::string err = reg != "CUDA" && reg != "MTL" ? "" :
-                                check_stacked_attn(arch, looped, dc.devs, reg == "CUDA", tokens, seed, stdev, ud.n_stacked_attn, verbosity >= LOG_LEVEL_INFO);
-                            if (!err.empty()) {
-                                LOG("\n%s: stacked attention, %s\n", __func__, err.c_str());
+                            for (const attn_types types : { ATTN_Q8_0, ATTN_MIXED }) {
+                                const std::string err = reg != "CUDA" && reg != "MTL" ? "" :
+                                    check_stacked_attn(arch, looped, dc.devs, reg == "CUDA", tokens, seed, stdev, types, ud, verbosity >= LOG_LEVEL_INFO);
+                                if (err.empty()) {
+                                    continue;
+                                }
+                                LOG("\n%s: stacked attention, %s, %s\n", __func__, attn_types_name(types), err.c_str());
                                 if (test_ok) {
                                     // not the NMSE vs. CPU of the row, which passed
                                     status_nmse = "\033[1;31mFAIL\033[0m (stacked)";
@@ -3686,11 +3779,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             };
                             if (cuda || reg == "CPU") {
                                 add_err("check_kv_q4", check_kv_q4(arch, looped, dc.devs, cuda, tokens, seed, stdev, ud.kernel_q4, info));
-                                for (const bool q8_attn : { false, true }) {
-                                    const std::string proj = q8_attn ? ", Q8_0 projections" : ", F32 projections";
-                                    add_err("check_kv_qpos"   + proj, check_kv_qpos  (arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud.n_stacked_attn, info));
-                                    add_err("check_kv_store"  + proj, check_kv_store (arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud, info));
-                                    add_err("check_depth_mix" + proj, check_depth_mix(arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud, info));
+                                for (const attn_types types : { ATTN_F32, ATTN_Q8_0, ATTN_MIXED }) {
+                                    const std::string proj = std::string(", ") + attn_types_name(types);
+                                    add_err("check_kv_qpos"   + proj, check_kv_qpos  (arch, looped, dc.devs, cuda, tokens, seed, stdev, types, ud, info));
+                                    add_err("check_kv_store"  + proj, check_kv_store (arch, looped, dc.devs, cuda, tokens, seed, stdev, types, ud, info));
+                                    add_err("check_depth_mix" + proj, check_depth_mix(arch, looped, dc.devs, cuda, tokens, seed, stdev, types, ud, info));
                                 }
                             }
 
@@ -3701,14 +3794,14 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 const std::vector<llama_token> batch_tokens(tokens.begin(), tokens.begin() + n_tokens);
                                 int n_chains = 0;
                                 if (cuda) {
-                                    n_chains = count_rel_bias_chains(model_and_ctx_dev.first.get(), batch_tokens);
+                                    n_chains = count_rel_bias_chains(trace_decode(model_and_ctx_dev.first.get(), batch_tokens).nodes);
                                 } else if (getenv("LLAMA_INKLING_AS_CUDA") == nullptr) {
-                                    const int n_chains_cpu = count_rel_bias_chains(model_and_ctx_cpu.first.get(), batch_tokens);
+                                    const int n_chains_cpu = count_rel_bias_chains(trace_decode(model_and_ctx_cpu.first.get(), batch_tokens).nodes);
                                     if (n_chains_cpu != 0) {
                                         add_err("graph", std::to_string(n_chains_cpu) + " relative-position bias chains in a graph that is not for CUDA");
                                     }
                                     const env_guard as_cuda("LLAMA_INKLING_AS_CUDA", "1");
-                                    n_chains = count_rel_bias_chains(model_and_ctx_cpu.first.get(), batch_tokens);
+                                    n_chains = count_rel_bias_chains(trace_decode(model_and_ctx_cpu.first.get(), batch_tokens).nodes);
                                 } else {
                                     n_chains = n_visit;
                                 }

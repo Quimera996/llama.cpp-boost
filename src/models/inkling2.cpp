@@ -221,7 +221,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         const int64_t n_extent    = hparams.is_swa(i) ? hparams.n_swa : hparams.n_relative_extent;
 
         // attention
-        // tensors are allocated in the order they are created: these six in the order of attn_stack::proj, so that post_load_data can
+        // tensors are allocated in the order they are created: these six in the order of attn_stack::run, so that post_load_data can
         // merge them. The sinks last, their few rows may not end on the alignment of the buffer
         layer.wq             = create_tensor(tn(LLM_TENSOR_ATTN_Q,         "weight", i), {n_embd, n_embd_head*n_head}, 0);
         layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), {n_embd, n_embd_head*n_head}, 0);
@@ -342,6 +342,7 @@ static void inkling2_close_gaps(const std::vector<ggml_tensor *> & parts) {
 // Stacked attention projections: one matmul for the q, gate, k, v, relative-position and sink projections of a token instead of six.
 // Every output row keeps its own dot product. Where q, k and v have inputs of their own, these are the three columns of the
 // matmul, and each projection is read from the column of its input.
+// Where the types are mixed, each run of neighbours in Q8_0 is one matmul, with one column if its projections share an input.
 // The approach (stacked weights, the inputs as columns, one norm for the q, k and v inputs) comes from TernaryNet's llama.cpp fork (MIT).
 // There the loader places the weights in a stack; here they are created in stack order and moved together after loading, which takes no
 // device memory. A layer that does not qualify keeps its separate matmuls, as do larger batches and LoRA adapters (build_layer).
@@ -352,12 +353,12 @@ void llama_model_inkling2::post_load_data() {
 
     const char * disable = getenv("LLAMA_STACKED_ATTN_DISABLE");
     if (disable && atoi(disable) != 0) {
-        LLAMA_LOG_INFO("%s: stacked the attention projections of 0 layers, kept %d separate (LLAMA_STACKED_ATTN_DISABLE)\n", __func__, n_layer);
+        LLAMA_LOG_INFO("%s: stacked the attention projections of 0 layers in 0 runs, kept %d separate (LLAMA_STACKED_ATTN_DISABLE)\n", __func__, n_layer);
         return;
     }
 
     ggml_init_params ctx_params = {
-        /*.mem_size   =*/ 2*n_layer*ggml_tensor_overhead(),
+        /*.mem_size   =*/ 4*n_layer*ggml_tensor_overhead(), // up to three runs and the norm
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -366,26 +367,28 @@ void llama_model_inkling2::post_load_data() {
         throw std::runtime_error("failed to create the context for the stacked attention weights");
     }
 
+    // whether the weights can be one matmul.
+    // Q8_0 only: up to 4 columns CUDA computes each row and column as it does a single column (mul_mat_vec_q), while some
+    // other types change to another kernel at 3 columns (ggml_cuda_mmq_few_min_ncols). Not so on NVIDIA compute capability
+    // 10.0 and above: there a single Q8_0 column is multiplied with F32 activations (ggml_cuda_should_use_mmvq_f32) and
+    // the three columns of a stack with activations rounded to 8 bits, so the stacked path is the coarser one
+    auto stackable = [&](const std::vector<ggml_tensor *> & parts) {
+        if (!can_merge_weights(parts, GGML_TYPE_Q8_0) || !inkling2_weights_in_sequence(parts)) {
+            return false;
+        }
+        // backends that read the weights as the loader wrote them: some others rearrange quantized weights in place. Not the CPU, where
+        // three columns are three times the work
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(parts[0]->buffer));
+        const std::string reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+        return reg == "CUDA" || reg == "MTL";
+    };
+
     int n_stacked = 0;
+    int n_runs    = 0;
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = layers[il];
 
-        // Q8_0 only: up to 4 columns CUDA computes each row and column as it does a single column (mul_mat_vec_q), while some
-        // other types change to another kernel at 3 columns (ggml_cuda_mmq_few_min_ncols). Not so on NVIDIA compute capability
-        // 10.0 and above: there a single Q8_0 column is multiplied with F32 activations (ggml_cuda_should_use_mmvq_f32) and
-        // the three columns of a stack with activations rounded to 8 bits, so the stacked path is the coarser one
         const std::vector<ggml_tensor *> proj = { l.wq, l.wqkv_gate, l.wk, l.wv, l.attn_rel, l.attn_sink_proj };
-        if (!can_merge_weights(proj, GGML_TYPE_Q8_0) || !inkling2_weights_in_sequence(proj)) {
-            continue;
-        }
-
-        // backends that read the weights as the loader wrote them: some others rearrange quantized weights in place. Not the CPU, where
-        // three columns are three times the work
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(l.wq->buffer));
-        const std::string reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
-        if (reg != "CUDA" && reg != "MTL") {
-            continue;
-        }
 
         const bool is_swa = hparams.is_swa(il);
         if (!is_swa) {
@@ -402,21 +405,42 @@ void llama_model_inkling2::post_load_data() {
             if ((const char *) norm[2]->data - (const char *) norm[0]->data != (ptrdiff_t) (2*ggml_nbytes(norm[0]))) {
                 continue;
             }
-            attn_stacks[il].qkv_norm = merge_weights(ctx_attn_stacks.get(), norm[0], 3, 1, "attn_qkv_inp_norm", il);
         }
 
-        inkling2_close_gaps(proj);
-        int64_t n_rows = 0;
-        for (const ggml_tensor * w : proj) {
-            n_rows += w->ne[1];
+        // the longest runs of neighbours that can be one matmul
+        auto & stack = attn_stacks[il];
+        for (size_t first = 0, end; first < proj.size(); first = end) {
+            std::vector<ggml_tensor *> run = { proj[first] };
+            for (end = first + 1; end < proj.size(); ++end) {
+                run.push_back(proj[end]);
+                if (!stackable(run)) {
+                    run.pop_back();
+                    break;
+                }
+            }
+            if (run.size() == 1) {
+                continue;
+            }
+            inkling2_close_gaps(run);
+            int64_t n_rows = 0;
+            for (const ggml_tensor * w : run) {
+                n_rows += w->ne[1];
+            }
+            stack.runs.push_back({ merge_weights(ctx_attn_stacks.get(), run[0], n_rows, 1, "attn_proj", il), (int) first, (int) run.size() });
         }
-        attn_stacks[il].proj = merge_weights(ctx_attn_stacks.get(), proj[0], n_rows, 1, "attn_proj", il);
+        if (stack.runs.empty()) {
+            continue;
+        }
+        if (!is_swa) {
+            stack.qkv_norm = merge_weights(ctx_attn_stacks.get(), l.attn_q_inp_norm, 3, 1, "attn_qkv_inp_norm", il);
+        }
+        n_runs += stack.runs.size();
         n_stacked++;
     }
 
     // a looped visit of a stacked layer takes the stack only with merged loop controls (build_layer)
-    LLAMA_LOG_INFO("%s: stacked the attention projections of %d layers, kept %d separate (a looped visit needs merged loop controls too)\n",
-            __func__, n_stacked, n_layer - n_stacked);
+    LLAMA_LOG_INFO("%s: stacked the attention projections of %d layers in %d runs, kept %d separate (a looped visit needs merged loop controls too)\n",
+            __func__, n_stacked, n_runs, n_layer - n_stacked);
 }
 
 // the banded decode step (decode_banded in build_inputs) needs a context of one sequence: say so where nothing else keeps it off
@@ -863,12 +887,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // one token: the projections as one matmul, see llama_model_inkling2::post_load_data
     const auto & stacks = static_cast<const llama_model_inkling2 &>(model).attn_stacks;
-    const llama_model_inkling2::attn_stack merged = n_tokens == 1 && loras->empty() && (size_t) ip < stacks.size() ?
-        stacks[ip] : llama_model_inkling2::attn_stack{};
+    const llama_model_inkling2::attn_stack * merged = n_tokens == 1 && loras->empty() && (size_t) ip < stacks.size() ? &stacks[ip] : nullptr;
+    const bool stacked = merged && !merged->runs.empty();
 
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
-    ggml_tensor * inputs_qkv = nullptr; // one token, merged_ctrl or merged.proj: the Q, K and V inputs as the rows of [n_embd, 3]
+    ggml_tensor * inputs_qkv = nullptr; // one token, merged_ctrl or stacked: the Q, K and V inputs as the rows of [n_embd, 3]
     auto split_inputs = [&]() {
         for (int j = 0; j < 3; ++j) {
             inputs[j] = ggml_view_2d(ctx0, inputs_qkv, n_embd, 1, inputs_qkv->nb[1], j*inputs_qkv->nb[1]);
@@ -876,7 +900,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     };
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query, il);
-        if (!is_swa && (merged_ctrl || (merged.proj && !messages_rows))) {
+        if (!is_swa && (merged_ctrl || (stacked && !messages_rows))) {
             inputs_qkv = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, mixed)), n_embd, 3);
         } else if (is_swa) {
             // one query, already contiguous
@@ -900,7 +924,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             inputs_qkv = build_norm(inputs_qkv, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         }
         // a full-attention layer with a stack splits after its norm, below
-        if (is_swa || !merged.proj) {
+        if (is_swa || !stacked) {
             split_inputs();
         }
     } else if (messages_rows) {
@@ -923,8 +947,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
 
     // SWA layers are normalized above
-    if (!is_swa && merged.proj && inputs_qkv) {
-        inputs_qkv = build_norm(inputs_qkv, merged.qkv_norm, nullptr, LLM_NORM_RMS, il);
+    if (!is_swa && stacked && inputs_qkv) {
+        inputs_qkv = build_norm(inputs_qkv, merged->qkv_norm, nullptr, LLM_NORM_RMS, il);
         split_inputs();
     } else if (!is_swa) {
         inputs_qkv = nullptr;
@@ -933,27 +957,45 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
     }
 
-    // the projections of the normalized inputs: rows of the stacked matmul, at the column of their input, or a matmul each
-    ggml_tensor * stack_inp = !merged.proj ? nullptr : is_swa && !messages_rows ? inputs[0] : inputs_qkv;
-    ggml_tensor * stack_out = stack_inp ? ggml_mul_mat(ctx0, merged.proj, stack_inp) : nullptr;
-    int64_t       stack_row = 0;
-    auto project = [&](ggml_tensor * w, int j) {
-        if (!stack_out) {
-            return build_lora_mm(w, inputs[j]);
-        }
-        const int64_t col = stack_inp->ne[1] == 1 ? 0 : j;
-        ggml_tensor * out = ggml_view_2d(ctx0, stack_out, w->ne[1], 1, stack_out->nb[1], col*stack_out->nb[1] + stack_row*stack_out->nb[0]);
-        stack_row += w->ne[1];
-        return out;
+    // the projections of the normalized inputs: rows of the matmul of their run, at the column of their input, or a matmul each.
+    // In the order of attn_stack::run, with the input of each; the order of the ops is that of their first use below
+    const std::pair<ggml_tensor *, int> weights[] = {
+        { layer.wq, 0 }, { layer.wqkv_gate, 0 }, { layer.wk, 1 }, { layer.wv, 2 }, { layer.attn_rel, 0 }, { layer.attn_sink_proj, 0 },
     };
-    // in the order of the stack; the order of the ops is that of their first use below
-    ggml_tensor * q_proj    = project(layer.wq,             0);
-    ggml_tensor * gate_proj = project(layer.wqkv_gate,      0);
-    ggml_tensor * k_proj    = project(layer.wk,             1);
-    ggml_tensor * v_proj    = project(layer.wv,             2);
-    ggml_tensor * rel_proj  = project(layer.attn_rel,       0);
-    ggml_tensor * sinks     = project(layer.attn_sink_proj, 0);
-    GGML_ASSERT(!stack_out || stack_row == stack_out->ne[0]);
+    ggml_tensor * proj[6] = {};
+    for (size_t r = 0; stacked && r < merged->runs.size(); ++r) {
+        const auto & run = merged->runs[r];
+        ggml_tensor * inp = inputs[weights[run.first].second];
+        for (int i = run.first; i < run.first + run.count; ++i) {
+            if (inputs[weights[i].second] != inp) {
+                inp = inputs_qkv;
+                break;
+            }
+        }
+        if (!inp) {
+            continue; // different inputs that are not rows of one tensor
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx0, run.proj, inp);
+        int64_t       row = 0;
+        for (int i = run.first; i < run.first + run.count; ++i) {
+            const int64_t n_rows = weights[i].first->ne[1];
+            const int64_t col    = inp == inputs_qkv ? weights[i].second : 0;
+            proj[i] = ggml_view_2d(ctx0, out, n_rows, 1, out->nb[1], col*out->nb[1] + row*out->nb[0]);
+            row += n_rows;
+        }
+        GGML_ASSERT(row == out->ne[0]);
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (!proj[i]) {
+            proj[i] = build_lora_mm(weights[i].first, inputs[weights[i].second]);
+        }
+    }
+    ggml_tensor * q_proj    = proj[0];
+    ggml_tensor * gate_proj = proj[1];
+    ggml_tensor * k_proj    = proj[2];
+    ggml_tensor * v_proj    = proj[3];
+    ggml_tensor * rel_proj  = proj[4];
+    ggml_tensor * sinks     = proj[5];
 
     // self-attention
     {

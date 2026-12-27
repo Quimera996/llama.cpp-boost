@@ -2729,11 +2729,17 @@ struct llama_model_inkling2 : public llama_model_base {
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
 
-    // attention weights of a layer as merged tensors, for single-token batches (post_load_data), nullptr if not merged:
+    // attention weights of a layer as merged tensors, for single-token batches (post_load_data), none if not merged:
     // they span the loaded weights, which are adjacent in memory, and own no memory
     struct attn_stack {
-        ggml_tensor * proj     = nullptr; // the rows of wq, wqkv_gate, wk, wv, attn_rel and attn_sink_proj
-        ggml_tensor * qkv_norm = nullptr; // full-attention layers, set with proj: the q, k and v input norms, [n_embd, 3]
+        // neighbours in the order wq, wqkv_gate, wk, wv, attn_rel, attn_sink_proj: the rows of count of them, from number first on
+        struct run {
+            ggml_tensor * proj;
+            int           first;
+            int           count;
+        };
+        std::vector<run> runs;
+        ggml_tensor *    qkv_norm = nullptr; // full-attention layers, set with runs: the q, k and v input norms, [n_embd, 3]
     };
     std::vector<attn_stack> attn_stacks; // per physical layer
     ggml_context_ptr        ctx_attn_stacks;
