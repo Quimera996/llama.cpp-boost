@@ -8,6 +8,8 @@ import sys
 import json
 from pathlib import Path
 
+import numpy as np
+
 from tqdm import tqdm
 from typing import Any, Sequence, NamedTuple
 
@@ -42,7 +44,13 @@ def find_token(token_list: Sequence[int], token: str) -> Sequence[int]:
     return token_ids
 
 
-def copy_with_new_metadata(reader: gguf.GGUFReader, writer: gguf.GGUFWriter, new_metadata: dict[str, MetadataDetails], remove_metadata: Sequence[str]) -> None:
+class NewTensor(NamedTuple):
+    name: str
+    data: np.ndarray[Any, Any]
+    type: gguf.GGMLQuantizationType
+
+
+def copy_with_new_metadata(reader: gguf.GGUFReader, writer: gguf.GGUFWriter, new_metadata: dict[str, MetadataDetails], remove_metadata: Sequence[str], new_tensors: Sequence[NewTensor] = ()) -> None:
     for field in reader.fields.values():
         # Suppress virtual fields and fields written by GGUFWriter
         if field.name == gguf.Keys.General.ARCHITECTURE or field.name.startswith('GGUF.'):
@@ -87,6 +95,10 @@ def copy_with_new_metadata(reader: gguf.GGUFReader, writer: gguf.GGUFWriter, new
         total_bytes += tensor.n_bytes
         writer.add_tensor_info(tensor.name, tensor.data.shape, tensor.data.dtype, tensor.data.nbytes, tensor.tensor_type)
 
+    for new_tensor in new_tensors:
+        total_bytes += new_tensor.data.nbytes
+        writer.add_tensor_info(new_tensor.name, new_tensor.data.shape, new_tensor.data.dtype, new_tensor.data.nbytes, new_tensor.type)
+
     bar = tqdm(desc="Writing", total=total_bytes, unit="byte", unit_scale=True)
 
     writer.write_header_to_file()
@@ -96,6 +108,10 @@ def copy_with_new_metadata(reader: gguf.GGUFReader, writer: gguf.GGUFWriter, new
     for tensor in reader.tensors:
         writer.write_tensor_data(tensor.data, tensor_endianess=reader.endianess)
         bar.update(tensor.n_bytes)
+
+    for new_tensor in new_tensors:
+        writer.write_tensor_data(new_tensor.data, tensor_endianess=reader.endianess)
+        bar.update(new_tensor.data.nbytes)
 
     writer.close()
 

@@ -30,6 +30,8 @@ pip install gguf[gui]
 
 [gguf/scripts/gguf_new_metadata.py](https://github.com/ggml-org/llama.cpp/blob/master/gguf-py/gguf/scripts/gguf_new_metadata.py) — Copies a GGUF file with added/modified/removed metadata values.
 
+[gguf/scripts/gguf_add_draft_head.py](gguf/scripts/gguf_add_draft_head.py) — Copies a Qwen3.5 GGUF file and adds a small output matrix of the most used tokens for the MTP drafts.
+
 [gguf/scripts/gguf_editor_gui.py](https://github.com/ggml-org/llama.cpp/blob/master/gguf-py/gguf/scripts/gguf_editor_gui.py) — Allows for viewing, editing, adding, or removing metadata values within a GGUF file as well as viewing its tensors with a Qt interface.
 
 ## Development

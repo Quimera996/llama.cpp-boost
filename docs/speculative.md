@@ -459,6 +459,22 @@ Each n-gram implementation has its own parameter:
 - `--spec-ngram-map-k-min-hits` for `ngram-map-k`
 - `--spec-ngram-map-k4v-min-hits` for `ngram-map-k4v`
 
+## Draft Head for the Most Used Tokens (`draft-mtp`)
+
+An MTP draft reads the full output matrix only to find its most likely tokens. For `qwen35` models with one MTP block the model file can hold a second, small output matrix with the rows of the most used tokens. `llama-server` uses it for all drafts if it is there, no option is needed. The target model still checks every draft with the full matrix, so only the drafts change: a token that is not in the list is never drafted. This holds for both values of `--spec-draft-sampling`.
+
+```bash
+# count the tokens of source code and documents with a running server
+python3 scripts/token-counts.py --url http://127.0.0.1:8080 --out tokens.txt my-project/ docs/
+
+# copy the model and add the rows of the 32768 most used tokens, the original is only read
+python3 gguf-py/gguf/scripts/gguf_add_draft_head.py model.gguf model-draft-head.gguf --tokens tokens.txt --rows 32768
+```
+
+`token-counts.py` sends the text of the files to the server at `--url`. The list and the new model file hold no text, but they show which tokens the files use: do not share them if the files are private.
+
+Special tokens, tool call and thinking tags and single bytes are always in the list. If the environment variable `LLAMA_MTP_DRAFT_HEAD_OFF` is set to any value, also to `0`, the server ignores the draft head: use it to compare both with one file, and unset it to use the head. `LLAMA_MTP_DRAFT_LOG=FILE` writes the three most likely candidates of every draft.
+
 ## Environment Variables for Comparisons
 
 Each of these brings back the older behaviour when set to `1`. They are read once.
