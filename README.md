@@ -1,3 +1,5 @@
+> This branch of [llama.cpp-boost](https://github.com/Quimera996/llama.cpp-boost) makes one model faster. [BOOST.md](BOOST.md) explains the changes, the build and the settings. Below is the original README.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
