@@ -182,6 +182,182 @@ def test_slot_restore_draft_state():
     assert timings[0]["draft_n_accepted"] == timings[1]["draft_n_accepted"]
 
 
+@pytest.mark.parametrize("draft", [False, True])
+def test_slot_restore_on_load(draft):
+    global server
+    if draft:
+        server.model_draft_hf_repo = server.model_hf_repo
+        server.spec_type = "draft-simple"
+    request = {
+        "prompt": "What is the capital of France?",
+        "n_predict": 16,
+        "id_slot": 0,
+        "cache_prompt": True,
+    }
+
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == 0
+    prompt = request["prompt"] + res.body["content"] + " And"
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "start.bin"})
+    assert res.status_code == 200
+    res = server.make_request("POST", "/completion", data={**request, "prompt": prompt})
+    assert res.status_code == 200
+    expected = res.body
+    assert expected["timings"]["cache_n"] > 0
+    server.stop()
+
+    # the first request after a load reuses the saved prompt like a request in the running server
+    server.slot_restore = "start.bin"
+    server.start()
+    res = server.make_request("POST", "/completion", data={**request, "prompt": prompt})
+    assert res.status_code == 200
+    assert res.body["content"] == expected["content"]
+    assert res.body["timings"]["cache_n"]  == expected["timings"]["cache_n"]
+    assert res.body["timings"]["prompt_n"] == expected["timings"]["prompt_n"]
+    if draft:
+        assert res.body["timings"]["draft_n_accepted"] == expected["timings"]["draft_n_accepted"]
+
+
+@pytest.mark.parametrize("filename,data,save_path,reason", [
+    ("missing.bin",     None,               True,  "cannot open the file"),
+    ("empty.bin",       b"",                True,  "No available space in KV cache or invalid slot save file"),
+    ("garbage.bin",     b"not a slot file", True,  "No available space in KV cache or invalid slot save file"),
+    ("truncated.bin",   struct.pack("<IIIiii", 0x67677371, 4, 3, 1, 2, 3), True, "No available space in KV cache or invalid slot save file"),
+    ("../outside.bin",  b"not a slot file", True,  "invalid filename"),
+    ("no-save-dir.bin", None,               False, "--slot-save-path is not set"),
+])
+def test_slot_restore_on_load_failure(tmp_path, filename, data, save_path, reason):
+    global server
+    slot_dir = tmp_path / "slots"
+    slot_dir.mkdir()
+    if data is not None:
+        (slot_dir / filename).write_bytes(data)
+    server.slot_save_path = str(slot_dir) if save_path else None
+    server.slot_restore = filename
+    server.log_path = str(tmp_path / "server.log")
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "n_predict": 4,
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == 0
+    with open(server.log_path) as f:
+        assert f"was not restored: {reason}" in f.read()
+
+
+# a save that was interrupted: the header is valid, the state is not complete
+def test_slot_restore_on_load_truncated_state(tmp_path):
+    global server
+    request = {
+        "prompt": "What is the capital of France?",
+        "n_predict": 4,
+        "id_slot": 0,
+        "cache_prompt": True,
+    }
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    content = res.body["content"]
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "cut.bin"})
+    assert res.status_code == 200
+    server.stop()
+
+    path = tmp_path / "cut.bin"
+    path.write_bytes(path.read_bytes()[:res.body["n_written"] // 2])
+
+    server.slot_restore = "cut.bin"
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == 0
+    assert res.body["content"] == content
+
+
+# the file does not name its adapters, a slot that served no request yet must not drop the restored prompt because of them
+@pytest.mark.parametrize("on_load", [True, False])
+def test_slot_restore_lora(tmp_path, on_load):
+    server = ServerPreset.stories15m_moe()
+    server.lora_files = [download_file("https://huggingface.co/ggml-org-dev/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf")]
+    server.slot_save_path = str(tmp_path)
+    prompt = "Look in thy glass and tell the face thou viewest"
+    server.start()
+
+    def complete(text, **kwargs):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": text,
+            "n_predict": 8,
+            "id_slot": 0,
+            "cache_prompt": True,
+            **kwargs,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    prompt += complete(prompt)["content"] + " And"
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "lora.bin"})
+    assert res.status_code == 200
+    expected = complete(prompt)
+    assert expected["timings"]["cache_n"] > 0
+    server.stop()
+
+    if on_load:
+        server.slot_restore = "lora.bin"
+    server.start()
+    if not on_load:
+        res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "lora.bin"})
+        assert res.status_code == 200
+
+    res = complete(prompt)
+    assert res["timings"]["cache_n"] == expected["timings"]["cache_n"]
+    assert res["content"] == expected["content"]
+
+    # other adapters in the request: the state cannot be reused
+    assert complete(prompt, lora=[{"id": 0, "scale": 0.0}])["timings"]["cache_n"] == 0
+
+
+def test_slot_restore_on_load_router(tmp_path):
+    preset = tmp_path / "preset.ini"
+    preset.write_text(
+        "[model-a]\n"
+        "hf-repo = ggml-org-dev/test-model-stories260K\n"
+        f"slot-save-path = {tmp_path}\n"
+        "slot-restore = start.bin\n"
+        "\n"
+        "[model-b]\n"
+        "hf-repo = ggml-org-dev/test-model-stories260K-infill\n"
+    )
+    router = ServerPreset.router()
+    router.models_preset = str(preset)
+    router.models_max = 1
+    router.start()
+
+    def complete(model):
+        res = router.make_request("POST", "/completion", data={
+            "model": model,
+            "prompt": "What is the capital of France?",
+            "n_predict": 4,
+            "id_slot": 0,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]
+
+    # there is no file yet at the first load
+    assert complete("model-a")["cache_n"] == 0
+    res = router.make_request("POST", "/slots/0?action=save", data={"model": "model-a", "filename": "start.bin"})
+    assert res.status_code == 200
+
+    # another model replaces model-a, the next request loads model-a again
+    assert complete("model-b")["cache_n"] == 0
+    assert complete("model-a")["cache_n"] > 0
+
+
 def test_slot_erase():
     global server
     server.start()

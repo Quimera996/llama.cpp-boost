@@ -1693,11 +1693,14 @@ private:
         // propagate new defaults back to caller
         params = params_base;
 
-        if (!is_resume) {
-            return init();
+        if (!is_resume && !init()) {
+            return false;
         }
 
-        if (callback_state) {
+        // no request can reach the slots before this returns
+        restore_slot_on_load();
+
+        if (is_resume && callback_state) {
             callback_state(SERVER_STATE_READY, {});
         }
 
@@ -3029,6 +3032,80 @@ private:
         return n_read;
     }
 
+    // replaces the slot's prompt with the one from a slot save file, returns the number of bytes read
+    // on error it throws and the slot is empty
+    size_t restore_slot(server_slot & slot, const std::string & filepath) {
+        try {
+            size_t n_packed = 0;
+            llama_tokens packed;
+            size_t nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+            if (nread != 0) {
+                packed.resize(std::max<size_t>(1, n_packed));
+                nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+            }
+            if (nread == 0) {
+                throw std::runtime_error("No available space in KV cache or invalid slot save file");
+            }
+            packed.resize(n_packed);
+
+            server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+            if (restored.size() > (size_t) slot.n_ctx) {
+                throw std::runtime_error("Restored prompt does not fit in the slot context");
+            }
+
+            if (!restored.validate(ctx_tgt)) {
+                throw std::runtime_error("Invalid tokens in slot save file");
+            }
+
+            slot.prompt.clear();
+            slot.prompt.tokens = std::move(restored);
+
+            // the file does not say which adapters it was made with: keep the ones of the slot's last prompt, a slot without one takes the global ones
+            if (slot.prompt.lora.empty()) {
+                slot.prompt.lora = params_base.lora_adapters;
+            }
+
+            // nread is the end offset of the llama state payload within the file
+            nread += load_slot_checkpoints(filepath, nread, slot);
+            nread += load_slot_draft(filepath, nread, slot);
+            return nread;
+        } catch (const std::exception &) {
+            slot.prompt_clear();
+            throw;
+        }
+    }
+
+    // --slot-restore: a failure is only logged, the model is usable without the saved prompt
+    void restore_slot_on_load() {
+        if (params_base.slot_restore.empty()) {
+            return;
+        }
+
+        const std::string filepath = params_base.slot_save_path + params_base.slot_restore;
+        try {
+            if (params_base.slot_save_path.empty()) {
+                throw std::runtime_error("--slot-save-path is not set");
+            }
+            if (!fs_validate_filename(params_base.slot_restore, true)) {
+                throw std::runtime_error("invalid filename");
+            }
+            if (!std::ifstream(filepath, std::ios::binary)) {
+                throw std::runtime_error("cannot open the file");
+            }
+
+            const int64_t t_start = ggml_time_us();
+
+            server_slot & slot = slots.front();
+            const size_t nread = restore_slot(slot, filepath);
+
+            SLT_INF(slot, "restored %zu tokens (%.3f MiB) from '%s' in %.2f ms\n",
+                    slot.prompt.tokens.size(), nread / 1024.0 / 1024.0, filepath.c_str(), (ggml_time_us() - t_start) / 1000.0);
+        } catch (const std::exception & err) {
+            SRV_WRN("--slot-restore: '%s' was not restored: %s\n", filepath.c_str(), err.what());
+        }
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3322,39 +3399,11 @@ private:
 
                     size_t nread = 0;
                     try {
-                        size_t n_packed = 0;
-                        llama_tokens packed;
-                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
-                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
-                        }
-                        if (nread == 0) {
-                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
-                        }
-                        packed.resize(n_packed);
-
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
-
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
-                        }
-
-                        if (!restored.validate(ctx_tgt)) {
-                            throw std::runtime_error("Invalid tokens in slot save file");
-                        }
-
-                        slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
+                        nread = restore_slot(*slot, filepath);
                     } catch (const std::exception & err) {
-                        slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3365,7 +3414,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;

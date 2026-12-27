@@ -3616,10 +3616,15 @@ private:
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    llama_io_read_file(llama_file * f) : file(f), size_left(f->size() - f->tell()) {}
 
     void read(void * dst, size_t size) override {
+        // llama_file::read_raw does not detect this on all platforms
+        if (size > size_left) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
         file->read_raw(dst, size);
+        size_left -= size;
         size_read += size;
     }
 
@@ -3635,6 +3640,7 @@ public:
 
 private:
     llama_file * file;
+    size_t size_left;
     size_t size_read = 0;
     std::vector<uint8_t> temp_buffer;
 };
@@ -4123,6 +4129,12 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     llama_file file(filepath, "rb");
+
+    // magic, version, token count
+    if (file.size() < 3*sizeof(uint32_t)) {
+        LLAMA_LOG_ERROR("%s: sequence state file is too small\n", __func__);
+        return 0;
+    }
 
     // version checks
     {

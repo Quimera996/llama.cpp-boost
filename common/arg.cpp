@@ -3719,6 +3719,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
     add_opt(common_arg(
+        {"--slot-restore"}, "FILE",
+        "restore this slot save file into slot 0 each time the model is loaded, before the first request; relative to --slot-save-path;\n"
+        "if it cannot be restored, the server logs a warning and starts with an empty slot (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.slot_restore = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_RESTORE"));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {

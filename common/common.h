@@ -752,6 +752,7 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    std::string slot_restore; // file in slot_save_path to restore into slot 0 after loading the model
     std::string media_path; // path to directory for loading media files
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 

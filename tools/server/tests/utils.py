@@ -84,6 +84,7 @@ class ServerProcess:
     reverse_prompt: str | None = None
     n_prompts: int | None = 0
     slot_save_path: str | None = None
+    slot_restore: str | None = None
     id_slot: int | None = None
     cache_prompt: bool | None = None
     n_slots: int | None = None
@@ -260,6 +261,8 @@ class ServerProcess:
             server_args.extend(["--slot-save-path", self.slot_save_path])
         if self.reasoning_budget_per_reply:
             server_args.append("--reasoning-budget-per-reply")
+        if self.slot_restore:
+            server_args.extend(["--slot-restore", self.slot_restore])
         if self.n_ga:
             server_args.extend(["--grp-attn-n", self.n_ga])
         if self.n_ga_w:

@@ -231,6 +231,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
 | `--slot-save-path PATH` | path to save slot kv cache (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_PATH) |
+| `--slot-restore FILE` | restore this slot save file into slot 0 each time the model is loaded, before the first request; relative to --slot-save-path;<br/>if it cannot be restored, the server logs a warning and starts with an empty slot (default: disabled)<br/>(env: LLAMA_ARG_SLOT_RESTORE) |
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--media-allow-private-urls` | allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: disabled, only public addresses)<br/>(env: LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS) |
 | `--models-dir PATH` | directory containing models for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_DIR) |
@@ -1312,6 +1313,10 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
     }
 }
 ```
+
+To restore a file each time the model is loaded, start the server with `--slot-restore FILE`. In router mode, set `slot-restore = FILE` in the model's own section of the `--models-preset` file, not on the router: a router option goes to every model.
+
+The file must come from the same model with the same number of slots (`--parallel`), K/V cache types (`-ctk`, `-ctv`) and LoRA adapters and scales, and its prompt must fit in the context of the slot. The file does not name its model or its adapters, so a wrong model with the same shapes, or other adapters, cannot be detected.
 
 ### POST `/slots/{id_slot}?action=erase`: Erase the prompt cache of the specified slot.
 
