@@ -2256,7 +2256,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (moe_cache) {
-        moe_cache->computed();
+        moe_cache->computed(status == GGML_STATUS_SUCCESS);
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -4893,7 +4893,7 @@ void llama_context::opt_epoch_iter(
             copy_experts.reset();
             ggml_opt_eval(opt_ctx, result);
             if (moe_cache) {
-                moe_cache->computed();
+                moe_cache->computed(false); // nothing is checked: the optimizer computes a copy of the graph
             }
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);

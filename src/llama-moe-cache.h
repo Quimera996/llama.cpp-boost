@@ -116,8 +116,9 @@ public:
     // before each graph is reused or built
     void prepare();
 
-    // after each graph was queued
-    void computed();
+    // after each graph, ok: it was queued. With LLAMA_MOE_CACHE_CHECK, waits for it and aborts if the cache on the device
+    // is not what the lookups of the host would have made of it
+    void computed(bool ok);
 
     // before the results of a graph are used, waits for a graph with staged copies: false if missing experts did not get to the device in time
     // the results are invalid then, and so is what the graph wrote to the memory of the context. The cache is valid again

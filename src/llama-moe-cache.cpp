@@ -1124,6 +1124,10 @@ struct llama_moe_cache::impl {
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
         } dev;
+
+        // LLAMA_MOE_CACHE_CHECK: what the lookups of the host would have made of the cache since the last upload (see check)
+        std::unique_ptr<moe_cache_lru> shadow;
+        std::vector<int32_t>           shadow_maps; // [n_expert, n_layer]
     };
 
     struct layer {
@@ -1277,6 +1281,20 @@ struct llama_moe_cache::impl {
     bool borrow_warned = false; // the banks moved between small ubatches
 
     int32_t n_layer_main = 0; // without the nextn layers
+
+    // LLAMA_MOE_CACHE_CHECK: 1 to compare the state of the device and the experts used by each ubatch, 2 for all the cached experts
+    int32_t check_level = 0;
+
+    // a lookup within the graph that is being computed, in order
+    struct check_lookup {
+        int32_t il;
+        const ggml_tensor * ids; // [n_used, n_tokens], kept until the graph is done
+        std::vector<ggml_tensor *> banks;
+    };
+    std::vector<check_lookup> check_lookups;
+    size_t n_check_graphs  = 0;
+    size_t n_check_experts = 0;
+    size_t n_check_staged  = 0; // staged copies in these graphs
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool staged) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
@@ -1456,6 +1474,10 @@ struct llama_moe_cache::impl {
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+
+        if (const char * env_check = getenv("LLAMA_MOE_CACHE_CHECK"); env_check != nullptr) {
+            check_level = atoi(env_check);
+        }
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1707,6 +1729,10 @@ struct llama_moe_cache::impl {
             init_dev((int32_t) ig, no_alloc);
         }
         lookup_on = in_graph;
+        if (check_level > 0 && hp.ok) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_CHECK does not support a CPU share, it is ignored\n", __func__);
+            check_level = 0;
+        }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
@@ -2449,9 +2475,141 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set(g.dev.carry, carry.data(), 0, ggml_nbytes(g.dev.carry));
             }
 
+            if (check_level > 0) {
+                g.shadow      = std::make_unique<moe_cache_lru>(lru);
+                g.shadow_maps.resize(layers.size()*lru.n_expert);
+                for (int32_t il : g.layers) {
+                    int32_t * slots = g.shadow_maps.data() + il*lru.n_expert;
+                    std::copy(lru.slot_map[il], lru.slot_map[il] + lru.n_expert, slots);
+                    g.shadow->slot_map[il] = slots;
+                }
+            }
+
             g.dev.host_newer = false;
         }
         g.dev.dev_newer = true;
+    }
+
+    // LLAMA_MOE_CACHE_CHECK, after each graph: the lookups that the device did within it are done again by the host on a copy of the state
+    // from before the graph, the state of the device must be the same, and the cached experts must have the bytes of the host experts
+    void check() {
+        std::vector<check_lookup> lookups;
+        std::swap(lookups, check_lookups);
+        if (lookups.empty()) {
+            return;
+        }
+
+        // after a failure the selected experts of the layers after it are not valid either
+        for (device & d : devices) {
+            if (d.stage && d.stage->is_active()) {
+                ggml_backend_synchronize(d.backend);
+                end_stage(d);
+            }
+            if (d.stage_failed) {
+                return;
+            }
+        }
+
+        std::vector<moe_cache_lru::fill> fills_ref;
+        std::vector<moe_cache_lru::fill> cpu_ref;
+        std::vector<std::vector<int32_t>> ids_ref;
+        size_t n_miss = 0;
+        for (const check_lookup & c : lookups) {
+            group & g = groups[layers[c.il].ig];
+            ggml_backend_synchronize(devices[g.id].backend);
+            std::vector<int32_t> & sel = ids_ref.emplace_back(ggml_nelements(c.ids));
+            ggml_backend_tensor_get(c.ids, sel.data(), 0, ggml_nbytes(c.ids));
+            size_t n_hit = 0;
+            if (!g.shadow || !g.shadow->plan(c.il, sel.data(), sel.size(), c.ids->ne[1], (int32_t) c.ids->ne[0], 0, [](size_t) { return (size_t) 0; }, fills_ref, cpu_ref, n_hit)) {
+                GGML_ABORT("MoE cache check: the host cannot look up layer %d", c.il);
+            }
+            n_miss += fills_ref.size();
+            if (layers[c.il].staged) {
+                n_check_staged += fills_ref.size();
+            }
+        }
+
+        std::vector<uint8_t> seen(groups.size(), 0);
+        for (const check_lookup & c : lookups) {
+            const int32_t ig = layers[c.il].ig;
+            if (seen[ig]) {
+                continue;
+            }
+            seen[ig] = 1;
+            group & g = groups[ig];
+            download(g);
+            check_state(ig);
+        }
+
+        // the experts that a later layer of the graph evicted are not in the cache any more
+        size_t n_checked = 0;
+        for (size_t i = 0; i < lookups.size(); ++i) {
+            const check_lookup & c = lookups[i];
+            std::vector<int32_t> experts = ids_ref[i];
+            if (check_level > 1) {
+                experts.resize(groups[layers[c.il].ig].lru.n_expert);
+                for (size_t e = 0; e < experts.size(); ++e) {
+                    experts[e] = (int32_t) e;
+                }
+            }
+            std::sort(experts.begin(), experts.end());
+            experts.erase(std::unique(experts.begin(), experts.end()), experts.end());
+            for (int32_t e : experts) {
+                n_checked += check_expert(c, e);
+            }
+        }
+        n_check_graphs++;
+        n_check_experts += n_checked;
+        LLAMA_LOG_DEBUG("%s: %zu lookups, %zu misses, %zu experts compared\n", __func__, lookups.size(), n_miss, n_checked);
+    }
+
+    // the state downloaded from the device is what the host made of it
+    void check_state(int32_t ig) const {
+        const group & g = groups[ig];
+        const moe_cache_lru & dev = g.lru;
+        const moe_cache_lru & ref = *g.shadow;
+
+        for (int32_t il : g.layers) {
+            for (int32_t e = 0; e < ref.n_expert; ++e) {
+                const int32_t s_dev = dev.slot_map[il][e];
+                const int32_t s_ref = ref.slot_map[il][e];
+                if (s_dev != s_ref) {
+                    GGML_ABORT("MoE cache check: group %d: expert %d of layer %d is in slot %d on the device and in slot %d on the host (%d: not cached)", ig, e, il, s_dev, s_ref, ref.empty);
+                }
+            }
+            if (dev.clock[il] != ref.clock[il]) {
+                GGML_ABORT("MoE cache check: group %d: the clock of layer %d differs", ig, il);
+            }
+        }
+        const bool lists = dev.key_of == ref.key_of && dev.prev == ref.prev && dev.next == ref.next && dev.list_of == ref.list_of && dev.n_filled == ref.n_filled &&
+            std::equal(std::begin(dev.head), std::end(dev.head), std::begin(ref.head)) && std::equal(std::begin(dev.tail), std::end(dev.tail), std::begin(ref.tail));
+        if (!lists) {
+            GGML_ABORT("MoE cache check: group %d: the lists of the slots differ", ig);
+        }
+        if (dev.last_use != ref.last_use || memcmp(dev.crf.data(), ref.crf.data(), ref.crf.size()*sizeof(float)) != 0) {
+            GGML_ABORT("MoE cache check: group %d: the use statistics of the experts differ", ig);
+        }
+    }
+
+    // the banks have the bytes of host expert e of the layer of c, returns false if it is not cached
+    bool check_expert(const check_lookup & c, int32_t e) const {
+        const layer & l = layers[c.il];
+        const group & g = groups[l.ig];
+        const int32_t s = g.lru.slot_map[c.il][e];
+        if (s >= g.n_slots) {
+            return false;
+        }
+        std::vector<uint8_t> data;
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w = l.experts[ip];
+            const size_t size = w->nb[2];
+            data.resize(size);
+            ggml_backend_tensor_get(c.banks[ip], data.data(), s*size, size);
+            if (memcmp(data.data(), (const uint8_t *) w->data + e*size, size) != 0) {
+                GGML_ABORT("MoE cache check: slot %d does not have the data of expert %d of %s", s, e, w->name);
+            }
+        }
+        return true;
     }
 
     // before a graph with staged copies: one at a time, they share the time that the copies can take
@@ -2649,6 +2807,9 @@ struct llama_moe_cache::impl {
                 if (cache->groups[ig].dev.staged) {
                     cache->begin_stage(cache->devices[cache->groups[ig].id]);
                 }
+                if (check.ids != nullptr) {
+                    cache->check_lookups.push_back(check);
+                }
             } else {
                 cache->download(cache->groups[ig]);
             }
@@ -2671,6 +2832,7 @@ struct llama_moe_cache::impl {
         bool in_graph;
         bool spare = false; // host_threads_spare when the graph was built
         bool paused = false; // device::stage_paused when the graph was built
+        check_lookup check = { -1, nullptr, {} }; // of the layer, with LLAMA_MOE_CACHE_CHECK
     };
 
     // true if the graph g looks up the experts of the layers of group ig within the graph
@@ -3393,6 +3555,17 @@ struct llama_moe_cache::impl {
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
+        if (check_level > 0) {
+            if (n_check_graphs == 0) {
+                LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_CHECK: nothing was checked, no graph looked up the cache on the device\n");
+            } else {
+                LLAMA_LOG_INFO("llama_moe_cache: LLAMA_MOE_CACHE_CHECK: no difference in %zu graphs with lookups, %zu experts compared, %zu staged copies\n",
+                    n_check_graphs, n_check_experts, n_check_staged);
+                if (n_check_staged == 0) {
+                    LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_CHECK: no staged copy was checked\n");
+                }
+            }
+        }
         for (const auto & st : stats_stage) {
             LLAMA_LOG_INFO("llama_moe_cache: staged copies: %zu experts in %zu requests, %.2f MiB in %.2f ms (%.2f GiB/s), the longest request took %.2f ms\n",
                 st.n_experts, st.n_requests, st.n_bytes/1024.0/1024.0, st.t_copy_us/1000.0,
@@ -3479,11 +3652,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // the side that looks up the layers of the group in this graph, each graph that reads its experts sets it
     const int32_t ig = il >= 0 && il < (int32_t) pimpl->layers.size() ? pimpl->layers[il].ig : -1;
     const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
+    impl::input * input = nullptr;
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
-        auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
-        input->spare  = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
-        input->paused = pimpl->devices[pimpl->groups[ig].id].stage_paused;
-        g.res->add_input(std::move(input));
+        auto inp = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
+        inp->spare  = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
+        inp->paused = pimpl->devices[pimpl->groups[ig].id].stage_paused;
+        input = static_cast<impl::input *>(g.res->add_input(std::move(inp)));
     }
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
@@ -3536,6 +3710,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share, staged);
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return skip();
+        }
+        if (pimpl->check_level > 0) {
+            // a copy of the selected experts that is still there when the graph is done
+            ggml_tensor * sel = ggml_cont(ctx0, selected_experts);
+            ggml_set_output(sel);
+            ggml_backend_sched_set_tensor_backend(g.sched, sel, pimpl->backend(il));
+            ggml_build_forward_expand(g.gf, sel);
+            input->check.il  = key_il;
+            input->check.ids = sel;
+            for (const ggml_tensor * w : pimpl->layers[key_il].experts) {
+                input->check.banks.push_back(pimpl->get_experts(w, il));
+            }
         }
         ggml_backend_sched_set_tensor_backend(g.sched, assign, pimpl->backend(il));
         g.cb(assign, "ffn_moe_slots", il);
@@ -3711,7 +3897,11 @@ void llama_moe_cache::prepare() {
     pimpl->prepare();
 }
 
-void llama_moe_cache::computed() {
+void llama_moe_cache::computed(bool ok) {
+    if (ok) {
+        pimpl->check();
+    }
+    pimpl->check_lookups.clear();
     pimpl->computed();
 }
 

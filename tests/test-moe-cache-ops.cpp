@@ -1626,6 +1626,7 @@ static bool same_logits(const std::vector<std::vector<float>> & ref, const std::
 }
 
 // a model with its experts in pageable memory: the lookups within the graph give the same bits as the lookups of the host
+// LLAMA_MOE_CACHE_CHECK compares the state of the cache and the cached experts with those of the host after each ubatch
 static test_result test_staged_model(ggml_backend_dev_t dev, std::string & err, bool lora) {
     gguf_context_ptr meta = borrow_model_meta();
     ggml_backend_dev_t devs[] = { dev, nullptr };
@@ -1668,10 +1669,11 @@ static test_result test_staged_model(ggml_backend_dev_t dev, std::string & err, 
             cp.n_ubatch        = 64;
             cp.moe_cache_size  = cache_size;
             set_env("LLAMA_MOE_CACHE_IN_GRAPH", staged ? "" : "0");
+            set_env("LLAMA_MOE_CACHE_CHECK",    staged ? "2" : "");
             set_env("LLAMA_MOE_CACHE_WARMUP",   lora ? "0" : ""); // start with an empty cache
             set_env("LLAMA_MOE_CACHE_STAGED",   staged ? "2" : ""); // from the first graph on
             llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
-            for (const char * name : { "LLAMA_MOE_CACHE_IN_GRAPH", "LLAMA_MOE_CACHE_WARMUP", "LLAMA_MOE_CACHE_STAGED" }) {
+            for (const char * name : { "LLAMA_MOE_CACHE_IN_GRAPH", "LLAMA_MOE_CACHE_CHECK", "LLAMA_MOE_CACHE_WARMUP", "LLAMA_MOE_CACHE_STAGED" }) {
                 set_env(name, "");
             }
             if (!ctx) {
@@ -1754,11 +1756,13 @@ struct staged_context {
         cp.n_ctx           = 1024;
         cp.n_ubatch        = 64;
         cp.moe_cache_size  = cache_size;
+        const bool check = strcmp(staged, "0") != 0;
         set_env("LLAMA_MOE_CACHE_STAGED", staged);
+        set_env("LLAMA_MOE_CACHE_CHECK",  check ? "2" : "");
         set_env("LLAMA_MOE_CACHE_WARMUP", warmup);
         ctx.reset();
         ctx.reset(llama_init_from_model(model.get(), cp));
-        for (const char * name : { "LLAMA_MOE_CACHE_STAGED", "LLAMA_MOE_CACHE_WARMUP" }) {
+        for (const char * name : { "LLAMA_MOE_CACHE_STAGED", "LLAMA_MOE_CACHE_CHECK", "LLAMA_MOE_CACHE_WARMUP" }) {
             set_env(name, "");
         }
         logits.clear();
@@ -1818,7 +1822,7 @@ static bool decode_recover(staged_context & sc, int & n_failed, std::string & er
 }
 
 // the missing experts do not get to the device in time, several times: llama_process fails, and with the memory from before the batch
-// the logits are those of a context without staged copies
+// the logits are those of a context without staged copies. LLAMA_MOE_CACHE_CHECK compares all the cached experts after it
 static test_result test_staged_timeout(ggml_backend_dev_t dev, std::string & err) {
     staged_context sc;
     if (!sc.load(dev) || !sc.init(6144*1024, "2", "")) {
