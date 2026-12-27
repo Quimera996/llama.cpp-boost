@@ -703,6 +703,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
+    ggml_backend_cuda_context & ctx;
     int device;
     int physical_device;
     CUdeviceptr pool_addr = 0;
@@ -714,7 +715,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;
 #endif
 
-    explicit ggml_cuda_pool_vmm(int device) :
+    ggml_cuda_pool_vmm(ggml_backend_cuda_context & ctx, int device) :
+        ctx(ctx),
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
@@ -768,7 +770,19 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id = physical_device;
             CUmemGenericAllocationHandle handle;
-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
+            CUresult err_create = cuMemCreate(&handle, reserve_size, &prop, 0);
+#ifdef USE_CUDA_GRAPH
+            if (err_create == CUDA_ERROR_OUT_OF_MEMORY) {
+                // the pool needs the memory more than the captured graphs do
+                cudaStreamCaptureStatus capture;
+                CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+                if (capture == cudaStreamCaptureStatusNone) {
+                    ctx.free_graph_instances();
+                    err_create = cuMemCreate(&handle, reserve_size, &prop, 0);
+                }
+            }
+#endif // USE_CUDA_GRAPH
+            CU_CHECK(err_create);
 
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
@@ -898,7 +912,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     }
 #if defined(GGML_USE_VMM)
     if (ggml_cuda_info().devices[device].vmm) {
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(ctx, device));
     }
 #endif // defined(GGML_USE_VMM)
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
@@ -937,6 +951,14 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     }
     it->second->last_used_time = time_now;
     return it->second.get();
+}
+
+void ggml_backend_cuda_context::free_graph_instances() {
+    ggml_cuda_internal_async_serve(*this); // the stream may wait for a function that this thread has to call
+    CUDA_CHECK(cudaStreamSynchronize(stream())); // the last launches may still run
+    for (auto & [key, graph] : cuda_graphs) {
+        graph->free_instances();
+    }
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
@@ -2623,7 +2645,28 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+// GGML_CUDA_GRAPH_TEST_OOM=N, for tests only: every Nth begin of a capture, instantiation or upload of a CUDA graph (they are counted
+// together) reports that the device is out of memory. Read at each use, so that a test can change it
+static bool ggml_cuda_graph_test_oom() {
+    static std::atomic<int> n_calls;
+    const char * env = getenv("GGML_CUDA_GRAPH_TEST_OOM");
+    const int    n   = env != nullptr ? atoi(env) : 0;
+    return n > 0 && ++n_calls % n == 0;
+}
+
+static cudaError_t ggml_cuda_graph_instantiate(cudaGraphExec_t * exec, cudaGraph_t cuda_graph, [[maybe_unused]] cudaStream_t stream) {
+    cudaError_t err = ggml_cuda_graph_test_oom() ? cudaErrorMemoryAllocation : cudaGraphInstantiate(exec, cuda_graph, nullptr, nullptr, 0);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC) && CUDART_VERSION >= 11080
+    // an upload runs no kernel, so nothing of the graph ran if it fails. What a first launch without it allocates is documented only for
+    // graphs with allocation nodes and graphs launched from the device
+    if (err == cudaSuccess) {
+        err = ggml_cuda_graph_test_oom() ? cudaErrorMemoryAllocation : cudaGraphUpload(*exec, stream);
+    }
+#endif
+    return err;
+}
+
+static cudaError_t ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device, cudaStream_t stream) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -2631,9 +2674,9 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
         }
         CUDA_CHECK(cudaGraphExecDestroy(instance));
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        instance.handle = nullptr;
         instance.clusters = std::move(clusters);
-        return;
+        return ggml_cuda_graph_instantiate(&instance.handle, cuda_graph, stream);
     }
 #else
     GGML_UNUSED(device);
@@ -2658,10 +2701,15 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
+        stat = ggml_cuda_graph_instantiate(&instance.handle, cuda_graph, stream);
     }
+    return stat;
+}
+
+// after the device had no memory for a CUDA graph, none is captured for this time. Read at each use, so that a test can change it
+static int ggml_cuda_graph_retry_ms() {
+    const char * env = getenv("GGML_CUDA_GRAPH_RETRY_MS");
+    return env != nullptr ? atoi(env) : 60000;
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -2673,27 +2721,73 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// true if err says that the device is out of memory. A CUDA graph is only an optimization: free the memory of all graphs,
+// and capture none for a while, as each try costs time and takes memory that other allocations need
+static bool ggml_cuda_graph_out_of_memory(ggml_backend_cuda_context * cuda_ctx, cudaError_t err) {
+    if (err != cudaErrorMemoryAllocation) {
+        return false;
+    }
+    (void) cudaGetLastError();
+
+    // what is launched from here on must run, not be captured
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(cuda_ctx->stream(), &capture));
+    GGML_ASSERT(capture == cudaStreamCaptureStatusNone);
+
+    const int retry_ms = ggml_cuda_graph_retry_ms();
+    if (cuda_ctx->n_graph_oom++ % 10 == 0) {
+        GGML_LOG_WARN("%s: not enough free memory on device %d for the CUDA graphs (%d times so far): continuing without them, which is slower. "
+                "They are tried again after %.1f s, with a warning every 10 times\n", __func__, cuda_ctx->device, cuda_ctx->n_graph_oom, retry_ms/1000.0);
+    } else {
+        GGML_LOG_DEBUG("%s: not enough free memory on device %d for the CUDA graphs\n", __func__, cuda_ctx->device);
+    }
+    cuda_ctx->free_graph_instances();
+    cuda_ctx->graph_retry_time = ggml_time_us() + retry_ms*1000ll;
+    return true;
+}
+
+// false if the device is out of memory, the stream is not captured then
+static bool ggml_cuda_graph_begin_capture(ggml_backend_cuda_context * cuda_ctx) {
+    const cudaError_t err = ggml_cuda_graph_test_oom() ? cudaErrorMemoryAllocation :
+        cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed);
+    if (ggml_cuda_graph_out_of_memory(cuda_ctx, err)) {
+        return false;
+    }
+    CUDA_CHECK(err);
+    return true;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+// false if the device is out of memory: nothing of the chunk ran then, and all instances are gone
+static bool ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
-    CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+    cudaError_t err = cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph);
+    if (ggml_cuda_graph_out_of_memory(cuda_ctx, err)) {
+        return false;
+    }
+    CUDA_CHECK(err);
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        err = ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device, cuda_ctx->stream());
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        err = ggml_cuda_graph_instantiate(&graph->instances[idx].handle, cuda_graph, cuda_ctx->stream());
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+    if (ggml_cuda_graph_out_of_memory(cuda_ctx, err)) {
+        return false;
+    }
+    CUDA_CHECK(err);
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 
     // the next chunk is instantiated after the host calls of this one: the runtime does not instantiate a graph while a host function waits
     ggml_cuda_internal_async_serve(*cuda_ctx);
+    return true;
 }
 #endif // USE_CUDA_GRAPH
 
@@ -2713,7 +2807,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    bool              capturing  = use_cuda_graph && cuda_graph_update_required && ggml_cuda_graph_begin_capture(cuda_ctx);
 #endif // USE_CUDA_GRAPH
+
+    // the start of the chunk that is not launched yet: if the device has no memory for its CUDA graph, its nodes are launched from here
+    // without a capture. No concurrent region is active at the start of a chunk
+    int chunk_begin  = 0;
+    int chunk_prev_i = 0;
+    [[maybe_unused]] bool launched = true;
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
         if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
@@ -2738,7 +2839,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
-            [[maybe_unused]] int prev_i = 0;
+            [[maybe_unused]] int prev_i = chunk_prev_i;
 
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
@@ -2802,15 +2903,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
-            for (int i = 0; i < cgraph->n_nodes; i++) {
+            for (int i = chunk_begin; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
-                    CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
+                if (capturing && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    launched = ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    if (!launched) {
+                        break;
+                    }
+                    chunk_begin  = i;
+                    chunk_prev_i = prev_i;
+                    chunk_end    = i + chunk_size;
+                    capturing    = ggml_cuda_graph_begin_capture(cuda_ctx);
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
@@ -2905,13 +3011,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            if (capturing) {
+                launched = launched && ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                if (!launched) {
+                    capturing = false;
+                    continue; // from chunk_begin
+                }
 
-            // drop the chunks left over from a longer graph
-            for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
-                CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
+                // drop the chunks left over from a longer graph
+                for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
+                    CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
+                }
+                graph->instances.resize(n_chunks);
             }
-            graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -2998,18 +3110,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     cuda_graph_update_required = graph->instances.empty();
                 }
             }
+
+            if (cuda_graph_update_required && ggml_time_us() < cuda_ctx->graph_retry_time) {
+                // the device had no memory for a graph: execute directly. There are no old instances that a later call could launch
+                GGML_ASSERT(graph->instances.empty());
+                use_cuda_graph             = false;
+                cuda_graph_update_required = false;
+            }
         }
     }
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
-        // Start CUDA graph capture
+        // the capture starts in ggml_cuda_graph_evaluate_and_capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
         }
-
-        CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);

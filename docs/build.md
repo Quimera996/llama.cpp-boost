@@ -328,6 +328,16 @@ For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with co
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.
 
+### CUDA Graphs
+
+If the card has no memory left for a CUDA graph, the server logs a warning, frees all captured graphs, runs without graphs (much slower, same results) and tries again after 60 seconds. It warns again every 10 failures.
+
+| Variable | Effect |
+|---|---|
+| `GGML_CUDA_DISABLE_GRAPHS=1` | no CUDA graphs |
+| `GGML_CUDA_GRAPH_RETRY_MS` | time without graphs after a failure (default: 60000) |
+| `GGML_CUDA_GRAPH_TEST_OOM=N` | for tests only: every Nth step that can need memory (begin of a capture, instantiation, upload) fails as if there was none. Set `GGML_CUDA_GRAPH_RETRY_MS=0` with it, or the first failure turns the graphs off for 60 seconds |
+
 ### Kernels and Fusions
 
 These environment variables turn off kernels and fusions, e.g. to compare speed and results. `1` turns them off, `0` is the same as unset. The variables of the MoE cache are in [moe-cache.md](moe-cache.md#environment-variables).
