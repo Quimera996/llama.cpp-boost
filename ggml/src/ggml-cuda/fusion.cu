@@ -2172,6 +2172,58 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+// SCALE -> [VIEW of its first columns] -> SILU, the low rank part of the hyper-connection mixers of qwen4exp. The rest of the
+// scaled columns has other readers, so the fused kernel writes both results. Returns the index of the SILU, 0 if there is none.
+static int ggml_cuda_match_scale_silu(const ggml_cgraph * cgraph, int i) {
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_SCALE_SILU_FUSION");
+
+    const ggml_tensor * scale = cgraph->nodes[i];
+    if (disabled || scale->op != GGML_OP_SCALE || (scale->type != GGML_TYPE_F32 && scale->type != GGML_TYPE_BF16)) {
+        return 0;
+    }
+
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j == cgraph->n_nodes) {
+        return 0;
+    }
+
+    const ggml_tensor * silu = cgraph->nodes[j];
+    const ggml_tensor * in   = silu->src[0];
+    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->type != scale->type ||
+            !(in == scale || (in->op == GGML_OP_VIEW && in->view_src == scale && in->view_offs == 0 && in->nb[1] == scale->nb[1])) ||
+            in->ne[0] > scale->ne[0] || in->ne[1] != scale->ne[1] || !ggml_is_matrix(scale) || !ggml_is_matrix(in) ||
+            !ggml_is_contiguous_rows(scale->src[0]) || !ggml_is_contiguous_rows(scale) || !ggml_is_contiguous(silu)) {
+        return 0;
+    }
+    return j;
+}
+
+static int ggml_cuda_try_fuse_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int j = ggml_cuda_match_scale_silu(cgraph, i);
+    if (j == 0 || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+
+    ggml_tensor *       scale = cgraph->nodes[i];
+    ggml_tensor *       silu  = cgraph->nodes[j];
+    const ggml_tensor * x     = scale->src[0];
+
+    // a value may only be written over itself
+    const auto conflict = [](const ggml_tensor * a, const ggml_tensor * b) {
+        return ggml_cuda_tensors_overlap(a, b) && !(a->data == b->data && a->nb[1] == b->nb[1]);
+    };
+    if (scale->ne[1] > 65535 || conflict(x, scale) || conflict(x, silu) || conflict(scale, silu) ||
+            (silu->data == scale->data && silu->src[0] != scale)) {
+        return 0;
+    }
+
+    ggml_cuda_op_scale_silu(*cuda_ctx, scale, silu);
+    return j - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2745,6 +2797,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    if (node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_scale_silu(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
@@ -3005,7 +3063,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         return env == nullptr || atoi(env) != 0;
     }();
 
-    // producers: the MUL of a fused RMS_NORM -> MUL or UNARY -> MUL and a gated DSV4_HC_PRE, they write q8_1 rows for MMVQ
+    // producers: the MUL of a fused RMS_NORM -> MUL or UNARY -> MUL, the SILU of a fused SCALE -> SILU and a gated DSV4_HC_PRE, they write q8_1 rows for MMVQ
     // (a DSV4_HC_PRE that is not gated can run earlier, fused into the chain of its weights)
     struct producer_info {
         int first; // the first node of the fused producer
@@ -3018,7 +3076,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
     // links left from an earlier split of the same graph
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_MUL || node->op == GGML_OP_DSV4_HC_PRE) {
+        if (node->op == GGML_OP_MUL || node->op == GGML_OP_UNARY || node->op == GGML_OP_DSV4_HC_PRE) {
             node->extra = nullptr;
         }
     }
@@ -3026,9 +3084,10 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         const bool    pre  = node->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(node, 1) != 0;
-        const int     p    = pre ? i : i + 1;
+        const int     silu = ggml_cuda_match_scale_silu(cgraph, i);
+        const int     p    = pre ? i : silu ? silu : i + 1;
         ggml_tensor * prod = cgraph->nodes[p];
-        if (!pre && ((node->op != GGML_OP_RMS_NORM && node->op != GGML_OP_UNARY) || prod->op != GGML_OP_MUL ||
+        if (!pre && !silu && ((node->op != GGML_OP_RMS_NORM && node->op != GGML_OP_UNARY) || prod->op != GGML_OP_MUL ||
                 (prod->src[0] != node && prod->src[1] != node))) {
             continue;
         }

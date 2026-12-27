@@ -159,7 +159,7 @@ int main() {
         return res;
     };
     const bool check_reuses = reuses && !any_set({ "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_GRAPH_OPT", "GGML_CUDA_CONVERT_SCRATCH",
-        "GGML_CUDA_DISABLE_CONVERT_HC" });
+        "GGML_CUDA_DISABLE_CONVERT_HC", "GGML_CUDA_DISABLE_SCALE_SILU_FUSION" });
 
     int n_fail = 0;
     std::mt19937 rng(42);
@@ -188,9 +188,9 @@ int main() {
                 }
                 ok = ok && a == b && (!reuses || reuses() == r1);
             }
-            // the norm, the mixer output (its three matmuls are one group) and the gated norm
+            // the norm, the SILU, the mixer output (its three matmuls are one group) and the gated norm
             if (check_reuses && n_tokens == 1 && n_embd % 512 == 0) {
-                ok = ok && n_reuses == 3;
+                ok = ok && n_reuses == 4;
             }
             // with more tokens it depends on the GPU how many of them MMVQ still computes, but some do
             if (check_reuses && ((n_tokens > 1 && n_tokens <= 3 && n_embd % 512 == 0) || (n_tokens == 8 && n_embd == 512))) {

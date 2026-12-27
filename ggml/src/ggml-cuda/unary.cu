@@ -792,6 +792,59 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused scale + silu */
+
+// ncols and stride are those of the scale node, dst has the first ncols_dst columns of each row, without gaps
+// convert: also write dst as q8_1 rows, see [TAG_CONVERT_SCRATCH]
+template <typename T>
+static __global__ void scale_silu_kernel(const T * x, T * scaled, T * dst, const int64_t ncols, const int64_t ncols_dst,
+        const int64_t stride_x, const int64_t stride_scaled, const float scale, const float bias, block_q8_1 * convert) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0 = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    const int64_t i1 = blockIdx.y;
+
+    if (i0 >= ncols) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const T s = ggml_cuda_cast<T>(scale * ggml_cuda_cast<float>(x[i1*stride_x + i0]) + bias);
+    scaled[i1*stride_scaled + i0] = s;
+
+    if (i0 >= ncols_dst) {
+        return;
+    }
+
+    const T       res = ggml_cuda_cast<T>(op_silu(ggml_cuda_cast<float>(s)));
+    const int64_t i   = i1*ncols_dst + i0;
+    dst[i] = res;
+
+    if (convert) {
+        quantize_q8_1_lane(ggml_cuda_cast<float>(res), convert + i/QK8_1, i % QK8_1);
+    }
+}
+
+template <typename T>
+static void scale_silu_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+    const ggml_tensor * x = scale_node->src[0];
+
+    const dim3 block_nums((x->ne[0] + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE, x->ne[1], 1);
+    const dim3 block_dims(CUDA_SILU_BLOCK_SIZE, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, ctx.stream());
+    ggml_cuda_kernel_launch(scale_silu_kernel<T>, launch_params, (const T *) x->data, (T *) scale_node->data, (T *) silu_node->data,
+        x->ne[0], silu_node->ne[0], (int64_t) (x->nb[1] / sizeof(T)), (int64_t) (scale_node->nb[1] / sizeof(T)),
+        ggml_get_op_params_f32(scale_node, 0), ggml_get_op_params_f32(scale_node, 1), ggml_cuda_convert_q8_1_dst(ctx, silu_node));
+}
+
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+    if (scale_node->type == GGML_TYPE_BF16) {
+        scale_silu_cuda<nv_bfloat16>(ctx, scale_node, silu_node);
+    } else {
+        GGML_ASSERT(scale_node->type == GGML_TYPE_F32);
+        scale_silu_cuda<float>(ctx, scale_node, silu_node);
+    }
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
