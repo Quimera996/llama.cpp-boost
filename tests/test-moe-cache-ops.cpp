@@ -449,6 +449,91 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
     return ok ? TEST_OK : TEST_FAIL;
 }
 
+// a shared expert next to experts that are copied: the CUDA backend computes it during the copy, but its gate, the product and the sum
+// are still one kernel (GGML_CUDA_DISABLE_OVERLAP_KEEP_GATE). the same bits as with a copy of the gate, which prevents that fusion
+static test_result test_shared_expert(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+    constexpr int64_t n_embd   = 64;
+    constexpr int64_t n_tokens = 4;
+
+    ggml_context_ptr ctx_ptr = make_context(16);
+    ggml_context *   ctx     = ctx_ptr.get();
+
+    ggml_tensor * bank  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_tensor * fills = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tokens, 2);
+    ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd);
+    ggml_tensor * gate  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+    ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+
+    const std::vector<uint8_t> src_data = random_rows(GGML_TYPE_F32, n_embd, n_tokens, 1);
+    host_memory host;
+    uint8_t * host_data = host.alloc(dev, src_data.size());
+    memcpy(host_data, src_data.data(), src_data.size());
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+    set_tensor(bank,  random_rows(GGML_TYPE_F32, n_embd, n_tokens, 2));
+    set_tensor(shexp, random_rows(GGML_TYPE_F32, n_embd, n_embd,   3));
+    set_tensor(gate,  random_rows(GGML_TYPE_F32, n_embd, 1,        4));
+    set_tensor(x,     random_rows(GGML_TYPE_F32, n_embd, n_tokens, 5));
+    set_tensor(fills, std::vector<int32_t>{ 0, 1, 2, 3, 3, -1, 0, 1 });
+
+    typedef uint64_t (*counter_t)();
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const auto launches = (counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sigmoid_mul_add_launches");
+
+    bool can_fuse = strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    for (const char * name : { "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_GRAPH_OPT", "GGML_CUDA_DISABLE_SIGMOID_MUL_ADD_FUSION",
+            "GGML_CUDA_CACHE_OVERLAP", "GGML_CUDA_DISABLE_OVERLAP_KEEP_GATE" }) {
+        can_fuse = can_fuse && getenv(name) == nullptr;
+    }
+
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+
+    std::vector<uint8_t> res[2];
+    for (bool separate : { false, true }) {
+        ggml_context_ptr ctx_gf = make_context(32);
+        ggml_context *   c      = ctx_gf.get();
+
+        ggml_tensor * filled = ggml_custom_inplace(c, fills, &bank, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        set_host(filled, host_data);
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+
+        ggml_cgraph * gf = ggml_new_graph(c);
+        ggml_tensor * routed = ggml_get_rows(c, bank, ggml_view_1d(c, filled, n_tokens, 0));
+        ggml_build_forward_expand(gf, routed);
+
+        ggml_tensor * shared = ggml_mul_mat(c, shexp, x);
+        ggml_build_forward_expand(gf, shared);
+        ggml_tensor * g = ggml_sigmoid(c, ggml_mul_mat(c, gate, x));
+        shared = ggml_mul(c, shared, separate ? ggml_cont(c, g) : g);
+        ggml_tensor * out = ggml_add(c, routed, shared);
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+
+        if (!supported(backend, gf)) {
+            return TEST_NOT_SUPPORTED;
+        }
+
+        // only the scheduler lets the backend reorder the graph
+        std::vector<ggml_backend_t> backends = { backend, cpu.get() };
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends.data(), nullptr, backends.size(), GGML_DEFAULT_GRAPH_SIZE, false, true));
+        const uint64_t n_start = launches ? launches() : 0;
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS);
+        const int n_launches = launches ? (int) (launches() - n_start) : 0;
+        if (n_launches != (can_fuse && !separate)) {
+            err = std::string(separate ? "with" : "without") + " a copy of the gate: " + std::to_string(n_launches) + " fused shared experts";
+            return TEST_FAIL;
+        }
+        res[separate].resize(ggml_nbytes(out));
+        ggml_backend_tensor_get(out, res[separate].data(), 0, ggml_nbytes(out));
+    }
+    if (res[0] != res[1]) {
+        err = "the results differ";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
 // the ops as a model uses them, for several rounds on the same caches:
 // ggml_internal_cache_assign, ggml_internal_cache_fill of each bank with its result, ggml_internal_cache_book, then a read of the copied rows
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
@@ -2129,6 +2214,8 @@ int main(void) {
         fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),
         fill_case(GGML_TYPE_Q4_0, { 64, 6, 9 },  2, 16, 6),
         fill_case(GGML_TYPE_Q8_0, { 32, 3, 9 },  2, 16, 6),
+
+        { "shared expert during a copy", test_shared_expert },
 
         cache_case(16,  2, 12, 4, 1),
         cache_case(16,  2, 12, 4, 3),

@@ -2224,17 +2224,16 @@ static int ggml_cuda_try_fuse_scale_silu(ggml_backend_cuda_context * cuda_ctx, g
     return j - i;
 }
 
-// SIGMOID -> MUL -> ADD with one gate value per row: a shared expert added to the routed ones (qwen4exp, qwen3next)
-static int ggml_cuda_try_fuse_sigmoid_mul_add(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+bool ggml_cuda_match_sigmoid_mul_add(const ggml_cgraph * cgraph, int i) {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_SIGMOID_MUL_ADD_FUSION");
 
     if (disabled || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 })) {
-        return 0;
+        return false;
     }
 
     const ggml_tensor * sigmoid = cgraph->nodes[i];
     const ggml_tensor * mul     = cgraph->nodes[i + 1];
-    ggml_tensor *       add     = cgraph->nodes[i + 2];
+    const ggml_tensor * add     = cgraph->nodes[i + 2];
     const ggml_tensor * gate    = sigmoid->src[0];
     const ggml_tensor * x       = mul->src[0];
     const ggml_tensor * a       = add->src[0] == mul ? add->src[1] : add->src[0];
@@ -2242,13 +2241,27 @@ static int ggml_cuda_try_fuse_sigmoid_mul_add(ggml_backend_cuda_context * cuda_c
     if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || mul->src[1] != sigmoid || x == sigmoid || a == mul ||
             (add->src[0] != mul && add->src[1] != mul) || !ggml_is_matrix(add) || gate->ne[0] != 1 || gate->ne[1] != add->ne[1] ||
             !ggml_are_same_shape(x, add) || !ggml_are_same_shape(a, add)) {
-        return 0;
+        return false;
     }
-    for (const ggml_tensor * t : { gate, x, a, (const ggml_tensor *) add }) {
+    for (const ggml_tensor * t : { gate, x, a, add }) {
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
-            return 0;
+            return false;
         }
     }
+    return true;
+}
+
+static int ggml_cuda_try_fuse_sigmoid_mul_add(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_match_sigmoid_mul_add(cgraph, i)) {
+        return 0;
+    }
+
+    const ggml_tensor * mul  = cgraph->nodes[i + 1];
+    ggml_tensor *       add  = cgraph->nodes[i + 2];
+    const ggml_tensor * gate = cgraph->nodes[i]->src[0];
+    const ggml_tensor * x    = mul->src[0];
+    const ggml_tensor * a    = add->src[0] == mul ? add->src[1] : add->src[0];
+
     // a value may only be written over itself
     if (ggml_cuda_tensors_overlap(gate, add) || (ggml_cuda_tensors_overlap(x, add) && x->data != add->data) ||
             (ggml_cuda_tensors_overlap(a, add) && a->data != add->data)) {

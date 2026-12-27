@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "fusion.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
@@ -1433,6 +1434,7 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
         std::unordered_set<const ggml_tensor *> mutated_bases;
         std::vector<int> cand_indices;
         const ggml_tensor * merge_node = nullptr;
+        int merge_idx = 0;
 
         auto mark_mutated = [&](const ggml_tensor * t) {
             if (const ggml_tensor * b = base_tensor(t)) {
@@ -1494,6 +1496,7 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
                 for (int j = 0; j < GGML_MAX_SRC; ++j) {
                     if (cand->src[j] != nullptr && cand_set.count(cand->src[j])) {
                         merge_node = cand;
+                        merge_idx  = k;
                         break;
                     }
                 }
@@ -1528,11 +1531,15 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
                 }
             }
 
+            // a gate that is fused with the merge node stays with it: one kernel there takes less time than two in the overlap
+            static const bool move_gate = ggml_cuda_env_flag("GGML_CUDA_DISABLE_OVERLAP_KEEP_GATE");
+            const bool keep_gate = !move_gate && merge_idx - 2 > i && ggml_cuda_match_sigmoid_mul_add(cgraph, merge_idx - 2);
+
             std::vector<int> hoist_indices;
             bool has_compute = false;
             for (int idx : cand_indices) {
                 const ggml_tensor * t = cgraph->nodes[idx];
-                if (needed.count(t)) {
+                if (needed.count(t) && !(keep_gate && idx >= merge_idx - 2)) {
                     hoist_indices.push_back(idx);
                     if (!ggml_cuda_is_view_or_noop(t)) {
                         has_compute = true;

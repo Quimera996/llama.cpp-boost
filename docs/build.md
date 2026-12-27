@@ -350,6 +350,7 @@ These environment variables turn off kernels and fusions, e.g. to compare speed 
 | `GGML_CUDA_DISABLE_IQ_SIGN_TABLE` | the table for the signs of IQ2_XXS, IQ2_XS and IQ3_XXS in the first of these two kernels |
 | `GGML_CUDA_DISABLE_SCALE_SILU_FUSION` | the fusion of SCALE and SILU in the hyper-connections of Qwen4 |
 | `GGML_CUDA_DISABLE_SIGMOID_MUL_ADD_FUSION` | the fusion that adds a gated shared expert |
+| `GGML_CUDA_DISABLE_OVERLAP_KEEP_GATE` | keeping the gate of a shared expert next to that addition when the rest of the shared expert is computed during the copies of the MoE cache |
 | `GGML_CUDA_DISABLE_CONVERT_HC` | sharing the 8-bit rows of the hyper-connections between matrix multiplications |
 | `GGML_CUDA_DISABLE_TOP_K_ROWS_WARP` | the kernel with a warp per picked block for the row lists of one token (sparse attention of Qwen4) |
 | `LLAMA_QSA_POOL_TABLES_DISABLE` | computing the pool tables of the sparse attention of Qwen4 in the graph, and with it the next one, on all backends |
