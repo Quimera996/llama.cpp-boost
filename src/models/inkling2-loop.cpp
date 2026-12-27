@@ -140,6 +140,8 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 // adjacent in one buffer a merged tensor is laid over them. Anything else keeps its separate matmuls.
 // LLAMA_MERGED_CTRL_DISABLE=1 at load: none are merged
 void llama_model_inkling2_loop::post_load_data() {
+    llama_model_inkling2::post_load_data();
+
     const int n_ctrl = (int) loop_layers.size()*LOOP_CTRL_COUNT;
 
     const char * disable = getenv("LLAMA_MERGED_CTRL_DISABLE");

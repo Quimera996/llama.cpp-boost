@@ -2723,8 +2723,19 @@ struct llama_model_inkling2 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
+    void post_load_data() override;
+
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
+
+    // attention weights of a layer as merged tensors, for single-token batches (post_load_data), nullptr if not merged:
+    // they span the loaded weights, which are adjacent in memory, and own no memory
+    struct attn_stack {
+        ggml_tensor * proj     = nullptr; // the rows of wq, wqkv_gate, wk, wv, attn_rel and attn_sink_proj
+        ggml_tensor * qkv_norm = nullptr; // full-attention layers, set with proj: the q, k and v input norms, [n_embd, 3]
+    };
+    std::vector<attn_stack> attn_stacks; // per physical layer
+    ggml_context_ptr        ctx_attn_stacks;
 
     // whether a merged tensor may read these weights: one type and one buffer, stored as is, and nothing that build_lora_mm
     // looks up by weight. Does not check that they are adjacent
