@@ -4543,6 +4543,16 @@ private:
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + checkpoint_min_spacing());
+                    // the checkpoint that was just restored already holds this state, keep it instead of copying the state again
+                    // LLAMA_SERVER_CKPT_KEEP_DISABLE=1: always copy
+                    static const bool always_copy = [] { const char * e = getenv("LLAMA_SERVER_CKPT_KEEP_DISABLE"); return e && atoi(e) != 0; }();
+                    if (do_checkpoint && !always_copy && !slot.prompt.checkpoints.empty()) {
+                        auto & last = slot.prompt.checkpoints.back();
+                        if (last.n_tokens == n_tokens_start && last.pos_min == pos_min && last.pos_max == pos_max) {
+                            last.id_task  = slot.task->id; // as a new one: not evicted during this task
+                            do_checkpoint = false;
+                        }
+                    }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

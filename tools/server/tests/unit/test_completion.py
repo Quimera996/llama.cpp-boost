@@ -767,3 +767,38 @@ def test_completion_checkpoint_kept_after_restore():
     for suffix in suffixes[1:]:
         assert len(suffix) > server.n_ubatch + 4
         assert cache_n(prefix + suffix) == len(prefix) - 1
+
+
+# a restored context checkpoint already holds the state, it must not be copied from the memory again
+def test_completion_checkpoint_not_created_again_after_restore(tmp_path):
+    global server
+    server = ServerPreset.tinyopenjev()  # hybrid model: every return to an earlier token needs a checkpoint
+    server.n_slots = 1
+    server.cache_ram = 0
+    server.temperature = 0.0
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
+    server.start()
+
+    prompt = "The quick brown fox jumps over the lazy dog while the farmer counts his sheep."
+    n_prompt = 0
+    for suffix in ["", " Then it rains for the rest of the day.", " Nobody knows where the sheep went afterwards."]:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt + suffix,
+            "n_predict": 8,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        timings = res.body["timings"]
+        if suffix == "":
+            n_prompt = timings["prompt_n"]
+        else:
+            # 4 tokens before the end of the first prompt, for the second suffix too: the kept checkpoint stays usable
+            assert timings["cache_n"] == n_prompt - 4
+    server.stop()
+
+    with open(server.log_path) as f:
+        log = f.read()
+    n_tokens = re.findall(r"created context checkpoint .*n_tokens = (\d+)", log)
+    assert log.count("restored context checkpoint") == 2
+    assert n_tokens.count(str(n_prompt - 4)) == 1
