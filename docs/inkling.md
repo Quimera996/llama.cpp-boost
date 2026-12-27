@@ -65,3 +65,12 @@ From 32,768 cells of chat on, a decode step over a q4_0/q4_0 cache takes the ban
 | Variable | Default | Effect |
 |---|---|---|
 | `LLAMA_INKLING_BANDED_Q4_MIN_KV` | 32768 | the chat size in cells from which the banded kernel is used, 0: always, negative: never. Read at each graph build |
+
+## Grid of the banded decode kernel
+
+From 8,192 cells on, the number of blocks follows from the card: four times as many as fit on its SMs at a time (12 per SM on an RTX 4070).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `GGML_CUDA_BANDED_VEC_BLOCKS_PER_SM` | 2 below 8,192 cells, then automatic | a fixed number of blocks per SM, 1 to 64 |
+| `GGML_CUDA_BANDED_VEC_WAVES` | 4 | how many times the SMs are filled in the automatic grid, 1 to 64 |

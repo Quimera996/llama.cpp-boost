@@ -4,6 +4,7 @@
 #include "fattn.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 static __device__ __forceinline__ float fattn_banded_load(
@@ -991,6 +992,95 @@ static bool fattn_banded_vec_usable(const ggml_tensor * dst) {
     return q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 && (uintptr_t) q->data % 16 == 0;
 }
 
+// The grid of the decode kernel, in blocks per SM:
+// - a cache below fattn_banded_vec_waves_min_kv cells: 2, tuned on a B200 at 256 to 4096 cells
+// - a longer cache: whole waves of the blocks of the kernel that an SM holds at a time (its occupancy), 4 waves. An RTX 4070
+//   holds 3 blocks of the q4_0 kernel for one query; at 47104 cells the op took 273 us with 2 blocks per SM, 230 with 8, 206
+//   with 12 and 212 with 16, and 12 was also the best at 204800 cells (810 us against 1084 with 2)
+// GGML_CUDA_BANDED_VEC_WAVES overrides the waves and GGML_CUDA_BANDED_VEC_BLOCKS_PER_SM the blocks per SM of every cache
+// (1 to 64 each), for sweeps
+static constexpr int64_t fattn_banded_vec_waves_min_kv = 8192;
+
+// the value of a variable from 1 to 64, 0 if it is not set
+static int fattn_banded_vec_env(const char * name) {
+    const char * env = getenv(name);
+    return env == nullptr ? 0 : std::min(std::max(atoi(env), 1), 64);
+}
+
+static int fattn_banded_vec_env_blocks_per_sm() {
+    static const int v = fattn_banded_vec_env("GGML_CUDA_BANDED_VEC_BLOCKS_PER_SM");
+    return v;
+}
+
+// occ: the blocks of the kernel that an SM holds at a time, 0 if not known
+static int64_t fattn_banded_vec_blocks_per_sm(const int64_t n_kv, const int occ) {
+    static const int waves = fattn_banded_vec_env("GGML_CUDA_BANDED_VEC_WAVES");
+    if (fattn_banded_vec_env_blocks_per_sm() > 0) {
+        return fattn_banded_vec_env_blocks_per_sm();
+    }
+    if (n_kv < fattn_banded_vec_waves_min_kv || occ < 1) {
+        return 2;
+    }
+    return int64_t(waves > 0 ? waves : 4)*occ;
+}
+
+// the blocks of an instance of the decode kernel that an SM of the device holds at a time, 0 if the query fails
+// device: the current one. Each instance asks once per device: two threads that ask at the same time store the same value, and a
+// failed query is not stored, the next launch asks again
+template<int D, int NR, ggml_type type_k, ggml_type type_v>
+static int fattn_banded_vec_occupancy(const int device) {
+    static std::atomic<int> cache[GGML_CUDA_MAX_DEVICES]; // zero: not known yet
+    int occ = cache[device].load(std::memory_order_relaxed);
+    if (occ > 0) {
+        return occ;
+    }
+    const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ, flash_attn_ext_banded_vec<D, NR, type_k, type_v>, fattn_banded_vec_threads, 0);
+    if (err != cudaSuccess || occ < 1) {
+        (void) cudaGetLastError(); // not fatal: clear it for the check after the launch
+        return 0;
+    }
+    cache[device].store(occ, std::memory_order_relaxed);
+    return occ;
+}
+
+// the instance of the decode kernel for the head size D, the rows per block NR and the types of k and v:
+// ACTION(D, NR, type of K, type of V)
+#define FATTN_BANDED_VEC_NR(ACTION, DD, TK, TV) \
+    switch (NR) { \
+        case 1:  ACTION(DD, 1, TK, TV); break; \
+        case 2:  ACTION(DD, 2, TK, TV); break; \
+        case 3:  ACTION(DD, 3, TK, TV); break; \
+        case 4:  ACTION(DD, 4, TK, TV); break; \
+        case 5:  ACTION(DD, 5, TK, TV); break; \
+        case 6:  ACTION(DD, 6, TK, TV); break; \
+        case 7:  ACTION(DD, 7, TK, TV); break; \
+        default: ACTION(DD, 8, TK, TV); break; \
+    }
+#define FATTN_BANDED_VEC_SAME(ACTION, DD) \
+    switch (k->type) { \
+        case GGML_TYPE_F16:  FATTN_BANDED_VEC_NR(ACTION, DD, GGML_TYPE_F16,  GGML_TYPE_F16);  break; \
+        case GGML_TYPE_BF16: FATTN_BANDED_VEC_NR(ACTION, DD, GGML_TYPE_BF16, GGML_TYPE_BF16); break; \
+        case GGML_TYPE_Q8_0: FATTN_BANDED_VEC_NR(ACTION, DD, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0); break; \
+        default:             FATTN_BANDED_VEC_NR(ACTION, DD, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0); break; \
+    }
+#define FATTN_BANDED_VEC_INSTANCE(ACTION) \
+    if (D == 64) { \
+        FATTN_BANDED_VEC_SAME(ACTION, 64); \
+    } else if (fattn_banded_vec_mma_direct(k->type, v->type)) { \
+        FATTN_BANDED_VEC_SAME(ACTION, 128); \
+    } else if (k->type == v->type) { \
+        switch (k->type) { \
+            case GGML_TYPE_Q4_1: FATTN_BANDED_VEC_NR(ACTION, 128, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1); break; \
+            case GGML_TYPE_Q5_0: FATTN_BANDED_VEC_NR(ACTION, 128, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0); break; \
+            default:             FATTN_BANDED_VEC_NR(ACTION, 128, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1); break; \
+        } \
+    } else if (v->type == GGML_TYPE_Q4_0) { \
+        FATTN_BANDED_VEC_NR(ACTION, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0); \
+    } else { \
+        FATTN_BANDED_VEC_NR(ACTION, 128, GGML_TYPE_Q8_0, GGML_TYPE_F16); \
+    }
+
 static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float scale, const int64_t rel_extent) {
     // ggml_flash_attn_ext_banded_set_causal: no mask, the kernels mask the cells after each query
     const int causal = ggml_flash_attn_ext_banded_is_causal(dst);
@@ -1016,21 +1106,35 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     constexpr int64_t tile      = fattn_banded_vec_threads/16*fattn_banded_vec_cpg; // D = 128
     constexpr int64_t min_chunk = tile;
     const int64_t base_blocks = k->ne[2]*n_rb*q->ne[3];
+
+    // one log line per backend context: for q4_0 K and V and for the other types, for one query and for more
+    const bool     q4      = k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
+    const uint64_t log_bit = uint64_t(1) << (17 + (q4 ? 0 : 2) + (n_q == 1 ? 0 : 1));
+    const bool     log_now = (ctx.logged_once & log_bit) == 0;
+
+    // the blocks of this kernel that an SM holds at a time, for the grid of a long cache and for the log line. If the query
+    // fails, the grid is that of a short cache
+    int occ = 0;
+    if (log_now || (fattn_banded_vec_env_blocks_per_sm() == 0 && n_kv >= fattn_banded_vec_waves_min_kv)) {
+#define OCC_BANDED_VEC_T(DD, NRR, TK, TV) occ = fattn_banded_vec_occupancy<DD, NRR, TK, TV>(ctx.device)
+        FATTN_BANDED_VEC_INSTANCE(OCC_BANDED_VEC_T)
+#undef OCC_BANDED_VEC_T
+    }
+
     // two blocks per SM: at 1-8 queries and 256-4096 cells this beats one wave of 3 per SM with 4-tile chunks
-    // (B200: 2-2.6x at 256-1024 cells, 1.3x at 4096)
-    const int64_t target      = int64_t(ggml_cuda_info().devices[ctx.device].nsm)*2;
+    // (B200: 2-2.6x at 256-1024 cells, 1.3x at 4096); a long cache: see fattn_banded_vec_waves_min_kv
+    const int64_t blocks_per_sm = fattn_banded_vec_blocks_per_sm(n_kv, occ);
+    const int64_t target        = int64_t(ggml_cuda_info().devices[ctx.device].nsm)*blocks_per_sm;
     int64_t n_chunks = std::max<int64_t>(1, std::min<int64_t>(target/base_blocks, (n_kv + min_chunk - 1)/min_chunk));
     n_chunks = std::min<int64_t>(n_chunks, 4096); // merge weights in shared memory
     const int64_t chunk = GGML_PAD((n_kv + n_chunks - 1)/n_chunks, tile);
     n_chunks = (n_kv + chunk - 1)/chunk;
 
-    // one log line per backend context: for q4_0 K and V and for the other types, for one query and for more
-    const bool     q4      = k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
-    const uint64_t log_bit = uint64_t(1) << (17 + (q4 ? 0 : 2) + (n_q == 1 ? 0 : 1));
-    if ((ctx.logged_once & log_bit) == 0) {
+    if (log_now) {
         ctx.logged_once |= log_bit;
-        GGML_LOG_INFO("%s: banded decode kernel, K %s, V %s, %d queries, %d cells in %d chunks\n", __func__,
-                ggml_type_name(k->type), ggml_type_name(v->type), (int) n_q, (int) n_kv, (int) n_chunks);
+        GGML_LOG_INFO("%s: banded decode kernel, K %s, V %s, %d queries, %d cells in %d chunks, %d blocks per SM, %d fit%s\n", __func__,
+                ggml_type_name(k->type), ggml_type_name(v->type), (int) n_q, (int) n_kv, (int) n_chunks, (int) blocks_per_sm, occ,
+                occ < 1 ? " (the occupancy query failed)" : "");
     }
 
     const int64_t n_rows = n_q*q->ne[2]*q->ne[3];
@@ -1059,41 +1163,7 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
         v->nb[1], v->nb[2], v->nb[3], m ? m->nb[1] : 0, m ? m->nb[2] : 0, m ? m->nb[3] : 0, \
         rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], sinks_s1, sinks_s2, \
         k_pos_d, q_pos_d, kpos_s1, qpos_s1, causal)
-#define LAUNCH_BANDED_VEC_NR(DD, TK, TV) \
-    switch (NR) { \
-        case 1:  LAUNCH_BANDED_VEC_T(DD, 1, TK, TV); break; \
-        case 2:  LAUNCH_BANDED_VEC_T(DD, 2, TK, TV); break; \
-        case 3:  LAUNCH_BANDED_VEC_T(DD, 3, TK, TV); break; \
-        case 4:  LAUNCH_BANDED_VEC_T(DD, 4, TK, TV); break; \
-        case 5:  LAUNCH_BANDED_VEC_T(DD, 5, TK, TV); break; \
-        case 6:  LAUNCH_BANDED_VEC_T(DD, 6, TK, TV); break; \
-        case 7:  LAUNCH_BANDED_VEC_T(DD, 7, TK, TV); break; \
-        default: LAUNCH_BANDED_VEC_T(DD, 8, TK, TV); break; \
-    }
-#define LAUNCH_BANDED_VEC_SAME(DD) \
-    switch (k->type) { \
-        case GGML_TYPE_F16:  LAUNCH_BANDED_VEC_NR(DD, GGML_TYPE_F16,  GGML_TYPE_F16);  break; \
-        case GGML_TYPE_BF16: LAUNCH_BANDED_VEC_NR(DD, GGML_TYPE_BF16, GGML_TYPE_BF16); break; \
-        case GGML_TYPE_Q8_0: LAUNCH_BANDED_VEC_NR(DD, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0); break; \
-        default:             LAUNCH_BANDED_VEC_NR(DD, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0); break; \
-    }
-    if (D == 64) {
-        LAUNCH_BANDED_VEC_SAME(64);
-    } else if (fattn_banded_vec_mma_direct(k->type, v->type)) {
-        LAUNCH_BANDED_VEC_SAME(128);
-    } else if (k->type == v->type) {
-        switch (k->type) {
-            case GGML_TYPE_Q4_1: LAUNCH_BANDED_VEC_NR(128, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1); break;
-            case GGML_TYPE_Q5_0: LAUNCH_BANDED_VEC_NR(128, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0); break;
-            default:             LAUNCH_BANDED_VEC_NR(128, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1); break;
-        }
-    } else if (v->type == GGML_TYPE_Q4_0) {
-        LAUNCH_BANDED_VEC_NR(128, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
-    } else {
-        LAUNCH_BANDED_VEC_NR(128, GGML_TYPE_Q8_0, GGML_TYPE_F16);
-    }
-#undef LAUNCH_BANDED_VEC_NR
-#undef LAUNCH_BANDED_VEC_SAME
+    FATTN_BANDED_VEC_INSTANCE(LAUNCH_BANDED_VEC_T)
 #undef LAUNCH_BANDED_VEC_T
     CUDA_CHECK(cudaGetLastError());
 
