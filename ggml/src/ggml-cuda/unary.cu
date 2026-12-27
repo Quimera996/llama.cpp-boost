@@ -845,6 +845,37 @@ void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scal
     }
 }
 
+/* fused sigmoid + mul + add */
+
+static __global__ void sigmoid_mul_add_kernel(const float * gate, const float * x, const float * a, float * dst, const int64_t k, const int64_t n) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    // the product is rounded before the sum, as in the separate ops
+    dst[i] = __fadd_rn(a[i], __fmul_rn(x[i], op_sigmoid(gate[i / n])));
+}
+
+static thread_local uint64_t sigmoid_mul_add_launches = 0;
+
+uint64_t ggml_cuda_sigmoid_mul_add_launches() {
+    return sigmoid_mul_add_launches;
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * x, const ggml_tensor * a, ggml_tensor * dst) {
+    sigmoid_mul_add_launches++;
+
+    const int64_t k = ggml_nelements(dst);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+        dim3((k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE), CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(sigmoid_mul_add_kernel, launch_params,
+        (const float *) gate->data, (const float *) x->data, (const float *) a->data, (float *) dst->data, k, dst->ne[0]);
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {

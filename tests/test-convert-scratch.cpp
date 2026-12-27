@@ -136,21 +136,23 @@ int main() {
     ggml_backend_ptr gpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr));
 
     std::vector<ggml_backend_t> backends = { cpu.get() };
-    // CUDA only: counts the matmuls that took their q8_1 rows from the producer
+    // CUDA only: count the matmuls that took their q8_1 rows from the producer, and the fused SIGMOID -> MUL -> ADD
     typedef uint64_t (*counter_t)();
-    counter_t reuses = nullptr;
+    counter_t reuses   = nullptr;
+    counter_t launches = nullptr;
     if (gpu) {
         backends.insert(backends.begin(), gpu.get());
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu.get()));
-        reuses = (counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmvq_src1_reuses");
-        if (strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && !reuses) {
-            printf("FAILED: no counter\n");
+        reuses   = (counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mmvq_src1_reuses");
+        launches = (counter_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_sigmoid_mul_add_launches");
+        if (strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && (!reuses || !launches)) {
+            printf("FAILED: no counters\n");
             return 1;
         }
     }
     printf("device: %s\n", ggml_backend_name(backends[0]));
 
-    // the count is only checked without the switches that change it; GGML_CUDA_GRAPH_OPT=1 reserves no scratch
+    // the counts are only checked without the switches that change them; GGML_CUDA_GRAPH_OPT=1 reserves no scratch
     const auto any_set = [](std::vector<const char *> names) {
         bool res = false;
         for (const char * name : names) {
@@ -158,8 +160,9 @@ int main() {
         }
         return res;
     };
-    const bool check_reuses = reuses && !any_set({ "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_GRAPH_OPT", "GGML_CUDA_CONVERT_SCRATCH",
+    const bool check_reuses   = reuses && !any_set({ "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_GRAPH_OPT", "GGML_CUDA_CONVERT_SCRATCH",
         "GGML_CUDA_DISABLE_CONVERT_HC", "GGML_CUDA_DISABLE_SCALE_SILU_FUSION" });
+    const bool check_launches = launches && !any_set({ "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_GRAPH_OPT", "GGML_CUDA_DISABLE_SIGMOID_MUL_ADD_FUSION" });
 
     int n_fail = 0;
     std::mt19937 rng(42);
@@ -171,22 +174,26 @@ int main() {
             test_graph fused   (backends, model, n_embd, n_tokens, false);
             test_graph separate(backends, model, n_embd, n_tokens, true);
 
-            bool     ok       = true;
-            uint64_t n_reuses = 0;
+            bool     ok         = true;
+            uint64_t n_reuses   = 0;
+            uint64_t n_launches = 0;
             for (int i = 0; i < N_EVAL; ++i) {
                 std::vector<float> data(ggml_nelements(fused.inp));
                 for (float & v : data) {
                     v = dist(rng);
                 }
-                const uint64_t r0 = reuses ? reuses() : 0;
+                const uint64_t r0 = reuses   ? reuses()   : 0;
+                const uint64_t l0 = launches ? launches() : 0;
                 const auto     a  = fused.eval(data);
-                const uint64_t r1 = reuses ? reuses() : 0;
+                const uint64_t r1 = reuses   ? reuses()   : 0;
+                const uint64_t l1 = launches ? launches() : 0;
                 const auto     b  = separate.eval(data);
-                // the later evaluations can replay a CUDA graph, which launches without the counter
+                // the later evaluations can replay a CUDA graph, which launches without the counters
                 if (i == 0) {
-                    n_reuses = r1 - r0;
+                    n_reuses   = r1 - r0;
+                    n_launches = l1 - l0;
                 }
-                ok = ok && a == b && (!reuses || reuses() == r1);
+                ok = ok && a == b && (!reuses || reuses() == r1) && (!launches || launches() == l1);
             }
             // the norm, the SILU, the mixer output (its three matmuls are one group) and the gated norm
             if (check_reuses && n_tokens == 1 && n_embd % 512 == 0) {
@@ -196,8 +203,11 @@ int main() {
             if (check_reuses && ((n_tokens > 1 && n_tokens <= 3 && n_embd % 512 == 0) || (n_tokens == 8 && n_embd == 512))) {
                 ok = ok && n_reuses > 0;
             }
-            printf("n_embd %4d, n_tokens %d: %s, q8_1 rows reused by %d matmuls\n",
-                (int) n_embd, (int) n_tokens, ok ? "OK" : "FAIL", (int) n_reuses);
+            if (check_launches) {
+                ok = ok && n_launches == 1;
+            }
+            printf("n_embd %4d, n_tokens %d: %s, q8_1 rows reused by %d matmuls, %d fused shared expert\n",
+                (int) n_embd, (int) n_tokens, ok ? "OK" : "FAIL", (int) n_reuses, (int) n_launches);
             n_fail += !ok;
         }
     }

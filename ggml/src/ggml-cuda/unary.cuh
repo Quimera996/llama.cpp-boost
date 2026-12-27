@@ -96,6 +96,12 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 // scale_node, then the SILU of the first columns of its result; writes both results
 void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node);
 
+// dst = a + x*sigmoid(gate), gate has one value per row
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * x, const ggml_tensor * a, ggml_tensor * dst);
+
+// For tests: how often the calling thread launched it.
+uint64_t ggml_cuda_sigmoid_mul_add_launches();
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
