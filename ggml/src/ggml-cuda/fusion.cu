@@ -1490,8 +1490,29 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     return n - 1;
 }
 
+static bool ggml_cuda_inkling2_mix_fusion_disabled(ggml_backend_cuda_context * cuda_ctx) {
+    if (cuda_ctx->inkling2_mix_fusion < 0) {
+        const char * env = getenv("GGML_CUDA_DISABLE_INKLING2_MIX_FUSION");
+        cuda_ctx->inkling2_mix_fusion = env != nullptr && atoi(env) != 0 ? 0 : 1;
+    }
+    return cuda_ctx->inkling2_mix_fusion == 0;
+}
+
+struct ggml_cuda_depth_mix_args {
+    const ggml_tensor * stack;
+    const ggml_tensor * cur;
+    const ggml_tensor * query;
+    ggml_tensor       * dst;
+    bool                norm; // the kernel normalizes cur, with eps
+    float               eps;
+    float               scale;
+};
+
 // depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
-static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// tests/test-llama-archs.cpp checks that the model graph still has this chain for one token, keep both in sync
+// returns the number of nodes of the chain that starts at node i, 0 if there is none. Reads no data pointers: it also runs before
+// the allocation
+static int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth_mix_args & args) {
     const ggml_tensor * node     = cgraph->nodes[i];
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
 
@@ -1566,13 +1587,45 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     const int out = i + n - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1)) {
         return 0;
     }
 
-    const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
-    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2);
-    return n - 1;
+    args = { stack, cur, query, mm2, has_norm, has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f, ggml_get_op_params_f32(sm, 0) };
+    return n;
+}
+
+static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_inkling2_mix_fusion_disabled(cuda_ctx)) {
+        return 0;
+    }
+
+    ggml_cuda_depth_mix_args args;
+    const int n_nodes = ggml_cuda_match_depth_mix(cgraph, i, args);
+    if (n_nodes == 0) {
+        return 0;
+    }
+
+    // the ranges are not checked for sources that no node computes. The query can be one in the compute buffer (op offload), and the block
+    // of another query may still read it
+    const int  out = i + n_nodes - 1;
+    const bool ok  = ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_nodes, &out, 1) && !ggml_cuda_tensors_overlap(args.dst, args.query);
+
+    // one line per backend context for each form of the chain that is fused, or found but not fused
+    const int64_t  n_rows = args.stack->ne[1] + 1;
+    const uint64_t bit    = uint64_t(1) << (25 + (n_rows % 2) + (args.query->ne[1] > 1 ? 2 : 0) + (args.norm ? 4 : 0) + (ok ? 8 : 0));
+    if ((cuda_ctx->logged_once & bit) == 0) {
+        cuda_ctx->logged_once |= bit;
+        GGML_LOG_INFO("%s: %s at %s (%s number of rows, %s, %s the norm)\n", __func__,
+                ok ? "depth mix fused" : "depth mix NOT fused, memory ranges", args.dst->name, n_rows % 2 ? "odd" : "even",
+                args.query->ne[1] > 1 ? "several queries" : "one query", args.norm ? "with" : "without");
+    }
+    if (!ok) {
+        return 0;
+    }
+
+    ggml_cuda_op_depth_mix(*cuda_ctx, args.stack, args.cur, args.norm, args.eps, args.query, args.scale, args.dst);
+    return n_nodes - 1;
 }
 
 static bool ggml_cuda_loop_ctrl_fusion_disabled() {
@@ -3038,6 +3091,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), args.q_dst);
                 }
             }
+        }
+    }
+    for (int i = 0; i < cgraph->n_nodes && !ggml_cuda_inkling2_mix_fusion_disabled(cuda_ctx); ++i) {
+        // Keep the inputs of the fused depth mix of one token out of the memory of its output. Not for larger batches: there the
+        // stacks are large, and the compute buffer could grow
+        ggml_cuda_depth_mix_args args;
+        const ggml_op op = cgraph->nodes[i]->op;
+        const int     n  = op == GGML_OP_RMS_NORM || op == GGML_OP_CONCAT ? ggml_cuda_match_depth_mix(cgraph, i, args) : 0;
+        if (n > 0 && args.cur->ne[2] == 1) {
+            for (const ggml_tensor * t : { args.stack, args.cur, args.query }) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), args.dst);
+            }
+            i += n - 1;
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {

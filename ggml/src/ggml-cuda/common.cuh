@@ -1512,12 +1512,15 @@ struct ggml_backend_cuda_context {
 
     // one bit for each log line that a context prints once (tests/test-llama-archs.cpp looks for them):
     // 0-15 the forms of the loop controller, 16 the relative-position bias (fusion.cu), 17-20 the banded decode kernel (fattn-banded.cu),
-    // 21-24 the forms of the K/V store (fusion.cu)
+    // 21-24 the forms of the K/V store (fusion.cu), 25-40 the forms of the depth mix (fusion.cu)
     uint64_t logged_once = 0;
 
     // whether the K/V store is fused, -1: GGML_CUDA_DISABLE_KV_STORE_FUSION was not read yet. Read once in each context, so that a
     // test can compare two contexts
     int kv_store_fusion = -1;
+
+    // the same for the depth mix of the Inkling 2 graph, GGML_CUDA_DISABLE_INKLING2_MIX_FUSION
+    int inkling2_mix_fusion = -1;
 
 #ifdef USE_CUDA_GRAPH
     // Map from graph key to cuda_graph - allows multiple graphs per context when the

@@ -1291,6 +1291,8 @@ struct decode_trace {
     std::vector<std::string> weights; // what the matmuls read as src0
     std::vector<std::string> merged;  // the merged weights among them, see post_load_data of llama_model_inkling2 and llama_model_inkling2_loop
     int                      n_rel_exact = 0; // the products with Rcur that are asked to be exact FP32 (GGML_PREC_F32_PEDANTIC)
+    int                      n_mix       = 0; // the depth mixes of Inkling 2: a softmax over products with stacked rows, not that of an attention
+    int                      n_mix_exact = 0; // the two products of a depth mix that are asked to be exact FP32
     int                      n_q_pos     = 0; // the banded attentions that get the position of the query and not those of the cells
 
     // the values that show the six attention projections of each layer visit of the Inkling 2 graph: Qcur, Kcur, Vcur and Rcur, which
@@ -1394,6 +1396,11 @@ static decode_trace trace_decode(llama_model * model, const std::vector<llama_to
         if (ask) {
             trace.nodes.push_back(t->op);
             trace.n_rel_exact += t->op == GGML_OP_MUL_MAT && strncmp(t->src[1]->name, "Rcur-", 5) == 0 && t->op_params[0] == GGML_PREC_F32_PEDANTIC;
+            // the rows of a mix are a CONCAT, or a single norm: the K of an attention is neither
+            auto is_mix_rows = [](const ggml_tensor * rows) { return rows->op == GGML_OP_CONCAT || rows->op == GGML_OP_RMS_NORM; };
+            trace.n_mix       += t->op == GGML_OP_SOFT_MAX && t->src[0]->op == GGML_OP_MUL_MAT && is_mix_rows(t->src[0]->src[0]);
+            trace.n_mix_exact += t->op == GGML_OP_MUL_MAT && t->op_params[0] == GGML_PREC_F32_PEDANTIC &&
+                (is_mix_rows(t->src[0]) || t->src[1]->op == GGML_OP_SOFT_MAX);
             trace.n_q_pos     += t->op == GGML_OP_FLASH_ATTN_EXT_BANDED && t->src[7] == nullptr && t->src[8] != nullptr;
         }
         if (ask && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
@@ -1553,10 +1560,12 @@ static bool cuda_fuses_rel_bias() {
 struct inkling2_log {
     int  n_merged_ctrl   = -1;    // see llama_model_inkling2_loop::post_load_data
     int  n_stacked_attn  = -1;    // see llama_model_inkling2::post_load_data
+    int  n_pass_msg      = 0;     // the layers whose messages are one mix, see llama_model_inkling2_loop::post_load_data
     int  loop_ctrl_fused = 0;     // see loop_ctrl_fused_form
     bool rel_bias_fused  = false; // the first relative-position bias (ggml_cuda_try_fuse_rel_bias)
     bool kernel_q4       = false; // the first run of the banded decode kernel for one token over q4_0 K and V (fattn_banded_vec_launch)
     int  kv_store_fused  = 0;     // see kv_store_fused_form
+    int  depth_mix_fused = 0;     // see depth_mix_fused_form
 };
 
 // the compute capability of a CUDA device, 890 for 8.9, 0 for other devices: the launch counter of a kernel returns it too
@@ -2951,6 +2960,33 @@ static int parse_kv_store_fused(const char * text) {
     return strstr(text, "with a factor of Q") != nullptr ? KV_STORE_FUSED_FACTOR : KV_STORE_FUSED;
 }
 
+// the depth mixes that the CUDA backend fused, from its log (ggml_cuda_try_fuse_depth_mix), which has one line for each form in every
+// backend context
+enum depth_mix_fused_form {
+    DEPTH_MIX_EVEN    = 1,  // an even number of rows
+    DEPTH_MIX_ODD     = 2,  // an odd number of rows
+    DEPTH_MIX_QUERIES = 4,  // more than one query: the attention mixes of the full-attention layers
+    DEPTH_MIX_NO_NORM = 8,  // a mix whose current input was normalized by a kernel of its own
+    DEPTH_MIX_MEMORY  = 16, // found, but not fused because of what its output overlaps
+};
+
+static int parse_depth_mix_fused(const char * text) {
+    if (strstr(text, "depth mix NOT fused") != nullptr) {
+        return DEPTH_MIX_MEMORY;
+    }
+    if (strstr(text, "depth mix fused") == nullptr) {
+        return 0;
+    }
+    return (strstr(text, "odd number of rows") != nullptr ? DEPTH_MIX_ODD     : DEPTH_MIX_EVEN) |
+           (strstr(text, "several queries")    != nullptr ? DEPTH_MIX_QUERIES : 0) |
+           (strstr(text, "without the norm")   != nullptr ? DEPTH_MIX_NO_NORM : 0);
+}
+
+// the forms that batches of one token must show, has_odd: a looped model. The others have one block, so two rows in every mix
+static int expected_depth_mix_fused(const bool has_odd) {
+    return DEPTH_MIX_EVEN | DEPTH_MIX_QUERIES | (has_odd ? DEPTH_MIX_ODD : 0);
+}
+
 // Inkling 2 with rotated q4_0 K and V: the CUDA backend clips, normalizes, rotates and stores the Q, K and V of one token in one kernel
 // (ggml_cuda_match_kv_store), which must leave the bytes of the separate kernels in the cache.
 // - the graph with the choices of CUDA must have the ops of that chain one after the other, once per visit
@@ -2963,8 +2999,8 @@ static int parse_kv_store_fused(const char * text) {
 // (kv-store.cu), so there an eighth of the bytes stored so far may differ, as in check_kv_q4, and the logits by its nmse_logits_q
 //
 // q8_attn: with Q8_0 attention projections, the combination that the released model runs with: on CUDA a decode step then has the stack of
-// the projections, the K/V store, the dense and the banded attention, the latter with the position of the query, and the
-// loop controllers in one graph, and the log of the run with the K/V store must show all of them. Every batch has one token, so that no
+// the projections, the K/V store, the dense and the banded attention, the latter with the position of the query, the loop controllers and
+// the depth mixes in one graph, and the log of the run with the K/V store must show all of them. Every batch has one token, so that no
 // form comes from a larger one
 // log: filled by the log callback. Returns what is wrong, empty if nothing
 static std::string check_kv_store(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
@@ -2980,9 +3016,9 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
     }
     // the other parts of the combination, unless the user turned one off
     bool combined = q8_attn;
-    for (const char * name : { "LLAMA_STACKED_ATTN_DISABLE", "LLAMA_MERGED_CTRL_DISABLE", "LLAMA_KV_QPOS_DISABLE",
-            "LLAMA_INKLING_BANDED_POS", "LLAMA_INKLING_BANDED_CAUSAL", "GGML_CUDA_BANDED_NO_VEC", "GGML_CUDA_DISABLE_LOOP_CTRL_FUSION",
-            "GGML_CUDA_DISABLE_REL_BIAS_FUSION" }) {
+    for (const char * name : { "LLAMA_STACKED_ATTN_DISABLE", "LLAMA_MERGED_CTRL_DISABLE", "LLAMA_MERGED_LOOP_MSG_DISABLE", "LLAMA_DEPTH_MIX_REUSE_DISABLE",
+            "LLAMA_KV_QPOS_DISABLE", "LLAMA_INKLING_BANDED_POS", "LLAMA_INKLING_BANDED_CAUSAL", "GGML_CUDA_BANDED_NO_VEC", "GGML_CUDA_DISABLE_LOOP_CTRL_FUSION",
+            "GGML_CUDA_DISABLE_REL_BIAS_FUSION", "GGML_CUDA_DISABLE_INKLING2_MIX_FUSION" }) {
         if (combined && getenv(name) != nullptr) {
             LOG("\ncheck_kv_store: the parts of the graph besides the K/V store are not checked, %s is set\n", name);
             combined = false;
@@ -2991,12 +3027,19 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
     const env_guard as_cuda(env_as_cuda, cuda ? nullptr : "1");
 
     log.n_stacked_attn = -1;
+    log.n_pass_msg     = 0;
     gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, q8_attn, true);
     llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER);
     const std::string err_stack = check_is_stacked(arch, cuda, q8_attn, log.n_stacked_attn);
     if (!err_stack.empty()) {
         return err_stack;
     }
+    // the earlier looped layout does not merge the queries of its messages
+    const int n_pass_msg_expected = arch == LLM_ARCH_INKLING2_LOOP ? 2 : 0;
+    if (combined && log.n_pass_msg != n_pass_msg_expected) {
+        return "the messages of " + std::to_string(log.n_pass_msg) + " layers are one mix, not of " + std::to_string(n_pass_msg_expected);
+    }
+
     // the visits of the full-attention layers and of all layers, see get_gguf_ctx
     const int n_full  = arch == LLM_ARCH_INKLING2_LOOP ? 3 : looped ? 2 : 1;
     const int n_visit = arch == LLM_ARCH_INKLING2_LOOP ? 6 : looped ? 4 : 3;
@@ -3054,6 +3097,7 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
             const env_guard disable(env_disable, fuse ? nullptr : "1");
             log.kv_store_fused  = 0;
             log.loop_ctrl_fused = 0;
+            log.depth_mix_fused = 0;
             log.rel_bias_fused  = false;
             log.kernel_q4       = false;
 
@@ -3105,10 +3149,12 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
             if (combined && fuse) {
                 const bool has_loop  = arch == LLM_ARCH_INKLING2_LOOP || looped;
                 const int  loop_ctrl = has_loop ? LOOP_CTRL_FUSED_QKV | LOOP_CTRL_FUSED_FFN : 0;
+                const int  depth_mix = expected_depth_mix_fused(has_loop);
                 // the sliding-window layers are dense in both graphs
-                if (log.loop_ctrl_fused != loop_ctrl || !log.rel_bias_fused || log.kernel_q4 != banded) {
-                    return name + ": with the K/V store the log shows the forms " + std::to_string(log.loop_ctrl_fused) + " of the loop controller, not " +
-                        std::to_string(loop_ctrl) + ", the relative-position bias " + (log.rel_bias_fused ? "fused" : "NOT fused") + ", and the banded decode kernel " +
+                if (log.loop_ctrl_fused != loop_ctrl || log.depth_mix_fused != depth_mix || !log.rel_bias_fused || log.kernel_q4 != banded) {
+                    return name + ": with the K/V store the log shows the forms " + std::to_string(log.loop_ctrl_fused) + " of the loop controller and " +
+                        std::to_string(log.depth_mix_fused) + " of the depth mix, not " + std::to_string(loop_ctrl) + " and " + std::to_string(depth_mix) +
+                        ", the relative-position bias " + (log.rel_bias_fused ? "fused" : "NOT fused") + ", and the banded decode kernel " +
                         (log.kernel_q4 ? "ran" : "did not run") + (log.kernel_q4 != banded ? ", which is wrong" : "");
                 }
             }
@@ -3156,6 +3202,142 @@ static std::string check_kv_store(const llm_arch arch, const bool looped, const 
     return "";
 }
 
+// The depth mixes of Inkling 2 for one token: on CUDA the graph has them in the order that the backend fuses into one kernel
+// (ggml_cuda_try_fuse_depth_mix) and builds the first mix of a pass once, and on every device the messages of a looped model are one
+// mix for each pass where the loader merged their queries (llama_model_inkling2_loop::post_load_data).
+// - the graph with the choices of CUDA has every mix in that order, no mixes besides those and the messages, and exact products for the
+//   messages of a whole pass
+// - each part must leave the logits as they are without it
+// - on CUDA: the forms in the log, and none that was found but not fused
+// - without the choices of CUDA the queries of the messages are not merged in host memory
+// q8_attn: with Q8_0 attention projections, which are stacked on CUDA. log: filled by the log callback
+// Returns what is wrong, empty if nothing
+static std::string check_depth_mix(const llm_arch arch, const bool looped, const std::vector<ggml_backend_dev_t> & devs, const bool cuda,
+        const std::vector<llama_token> & tokens, const size_t seed, const float stdev, const bool q8_attn, inkling2_log & log, const bool verbose) {
+    const char * env_msg   = "LLAMA_MERGED_LOOP_MSG_DISABLE";
+    const char * env_reuse = "LLAMA_DEPTH_MIX_REUSE_DISABLE";
+    const char * env_fuse  = "GGML_CUDA_DISABLE_INKLING2_MIX_FUSION";
+    for (const char * name : { env_msg, env_reuse, env_fuse, "LLAMA_INKLING_AS_CUDA", "GGML_CUDA_DISABLE_FUSION" }) {
+        if (getenv(name) != nullptr) {
+            LOG("\ncheck_depth_mix: skipped, %s is set\n", name);
+            return "";
+        }
+    }
+    // heads of 128 values: CUDA has no flash attention with a relative bias for the heads of 32 values of the smaller model
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 0, looped, q8_attn, true);
+    if (!cuda) {
+        log.n_pass_msg = 0;
+        get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER);
+        if (log.n_pass_msg != 0) {
+            return "the messages of " + std::to_string(log.n_pass_msg) + " layers in host memory are one mix";
+        }
+    }
+    const env_guard as_cuda("LLAMA_INKLING_AS_CUDA", cuda ? nullptr : "1");
+
+    // the visits, the first of which has no attention mix, and the output. A looped model has two passes, and the second one starts
+    // with the attention mix of the first one, see get_gguf_ctx
+    const bool loop    = arch == LLM_ARCH_INKLING2_LOOP;
+    const int  n_visit = loop ? 6 : looped ? 4 : 3;
+    const int  n_mix   = 2*n_visit;
+    const int  n_again = loop || looped ? 1 : 0;
+    const int  n_core  = loop ? 2 : looped ? 1 : 0; // the looped visits
+
+    struct config {
+        const char * name;
+        bool         msg;
+        bool         reuse;
+        bool         fuse;
+    };
+    // the first one is the reference
+    std::vector<config> configs = { { "all off", false, false, true }, { "messages once per pass", true, false, true },
+        { "mixes in one order", false, true, true }, { "all on", true, true, true } };
+    if (cuda) {
+        configs.push_back({ "all on, separate kernels", true, true, false });
+    }
+
+    // the separate products of the messages and of the mixes with an odd number of rows are TF32 on CUDA. Mixes with the
+    // messages of another layer move the logits by more than that
+    // Q8_0 projections: a last bit that differs can move an 8-bit activation by a step, so the limit is higher there on CUDA (8e-5 is
+    // common). The run with F32 projections is the strict one
+    const double nmse_max = !cuda ? 1e-10 : q8_attn ? 3e-4 : 1e-5;
+
+    std::vector<float> ref;
+    for (const config & c : configs) {
+        const env_guard guard_msg  (env_msg,   c.msg   ? nullptr : "1");
+        const env_guard guard_reuse(env_reuse, c.reuse ? nullptr : "1");
+        const env_guard guard_fuse (env_fuse,  c.fuse  ? nullptr : "1");
+        const std::string name = c.name;
+
+        log.n_stacked_attn = -1;
+        log.n_pass_msg     = 0;
+        llama_model_ptr   model      = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER);
+        const int         n_pass_msg = log.n_pass_msg;
+        const std::string err_stack  = check_is_stacked(arch, cuda, q8_attn, log.n_stacked_attn);
+        if (!err_stack.empty()) {
+            return name + ": " + err_stack;
+        }
+        // the earlier layout keeps the queries of a layer in two tensors
+        const int n_pass_msg_expected = loop && c.msg ? n_core : 0;
+        if (n_pass_msg != n_pass_msg_expected) {
+            return name + ": the messages of " + std::to_string(n_pass_msg) + " layers are one mix, not of " + std::to_string(n_pass_msg_expected);
+        }
+
+        // with the views: the backend asks for these nodes one after the other
+        const std::vector<ggml_op> chain = { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT };
+        for (const size_t n_tokens : { 1, 2 }) {
+            const decode_trace trace = trace_decode(model.get(), { tokens.begin(), tokens.begin() + n_tokens });
+            int n_chains = 0;
+            for (auto it = trace.nodes.begin(); (it = std::search(it, trace.nodes.end(), chain.begin(), chain.end())) != trace.nodes.end(); it += chain.size()) {
+                n_chains++;
+            }
+            const bool one               = n_tokens == 1;
+            const bool pass_msg          = one && n_pass_msg > 0;
+            const int  n_chains_expected = one && c.reuse ? n_mix - n_again : 0;
+            const int  n_mix_expected    = n_mix - (one && c.reuse ? n_again : 0) + (pass_msg ? 1 : n_core);
+            const int  n_exact_expected  = pass_msg ? 2 : 0;
+            if (n_chains != n_chains_expected || trace.n_mix != n_mix_expected || trace.n_mix_exact != n_exact_expected) {
+                return name + ", " + std::to_string(n_tokens) + " tokens: " + std::to_string(n_chains) + " chains, " + std::to_string(trace.n_mix) +
+                    " mixes and " + std::to_string(trace.n_mix_exact) + " exact products, not " + std::to_string(n_chains_expected) + ", " +
+                    std::to_string(n_mix_expected) + " and " + std::to_string(n_exact_expected);
+            }
+        }
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        log.depth_mix_fused = 0;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        const std::vector<float> logits = get_logits_single_token(model.get(), lctx.get(), { tokens.begin(), tokens.begin() + 32 });
+        const int                fused  = log.depth_mix_fused;
+
+        // the kernel takes the mixes in the one order only
+        const int fused_expected = c.reuse && c.fuse ? expected_depth_mix_fused(loop || looped) : 0;
+        if (cuda && fused != fused_expected) {
+            return name + ": the log shows the forms " + std::to_string(fused) + " of the depth mix, not " + std::to_string(fused_expected);
+        }
+
+        if (ref.empty()) {
+            ref = logits;
+            continue;
+        }
+        const double err = nmse(ref, logits);
+        if (!(err <= nmse_max)) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), ": the logits differ from those without it by NMSE %.2e", err);
+            return name + buf;
+        }
+        if (verbose) {
+            LOG("check_depth_mix: %s, %s: logits NMSE %.2e\n", q8_attn ? "Q8_0 projections" : "F32 projections", c.name, err);
+        }
+    }
+    return "";
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t : inkling2_log {
         struct {
@@ -3179,6 +3361,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         ud->rel_bias_fused  |= strstr(text, "relative-position bias fused") != nullptr;
         ud->kernel_q4       |= strstr(text, "banded decode kernel, K q4_0, V q4_0, 1 queries") != nullptr;
         ud->kv_store_fused  |= parse_kv_store_fused(text);
+        ud->depth_mix_fused |= parse_depth_mix_fused(text);
+        sscanf(text, "post_load_data: loop messages once per pass for one token, %d layers", &ud->n_pass_msg);
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -3506,6 +3690,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     const std::string proj = q8_attn ? ", Q8_0 projections" : ", F32 projections";
                                     add_err("check_kv_qpos"   + proj, check_kv_qpos  (arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud.n_stacked_attn, info));
                                     add_err("check_kv_store"  + proj, check_kv_store (arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud, info));
+                                    add_err("check_depth_mix" + proj, check_depth_mix(arch, looped, dc.devs, cuda, tokens, seed, stdev, q8_attn, ud, info));
                                 }
                             }
 

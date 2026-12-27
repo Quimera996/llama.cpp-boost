@@ -2764,8 +2764,11 @@ struct llama_model_inkling2 : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
-        // il: the layer whose device runs the mix (the shared stacks are kept per device), -1 if unknown
-        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, int il = -1);
+        // il: the layer whose device runs the mix (the shared stacks are kept per device), -1 for the output or if unknown
+        // share_rows: several mixes over the same blocks and cur, each with a query of its own, share their transposed rows
+        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, int il = -1, bool share_rows = false);
+        // one token: the mixes of many queries over the same rows as one product, [n_embd, n_queries]. dev: the device that runs it
+        ggml_tensor * mix_queries(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * queries, ggml_backend_dev_t dev);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
@@ -2790,9 +2793,9 @@ struct llama_model_inkling2 : public llama_model_base {
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
-        // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
+        // cache slot il of physical layer ip; messages [n_embd, LOOP_CTRL_COUNT, n_tokens] are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-                ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+                ggml_tensor * messages_rows = nullptr, const loop_layer * loop = nullptr);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
         // banded flash attention for layer il on its device and cache
         bool use_banded(int il, bool swa);
@@ -2825,7 +2828,11 @@ struct llama_model_inkling2 : public llama_model_base {
         std::map<std::pair<ggml_backend_dev_t, std::vector<ggml_tensor *>>, block_stack> block_stacks;
         // the rows of each mix, the stack of its blocks and its current input last
         std::map<std::pair<ggml_backend_dev_t, std::vector<ggml_tensor *>>, block_stack> mix_states;
-        const block_stack * stack(const std::vector<ggml_tensor *> & blocks, int il);
+        const block_stack * stack(const std::vector<ggml_tensor *> & blocks, ggml_backend_dev_t dev);
+        const block_stack & mix_rows(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_backend_dev_t dev);
+
+        // one token: the mixes built so far, by their rows (see mix_states) and query
+        std::map<std::pair<std::pair<ggml_backend_dev_t, std::vector<ggml_tensor *>>, ggml_tensor *>, ggml_tensor *> mixes;
 
         // the zero sinks, per layer device, keyed by -n_head
         std::map<std::pair<std::pair<ggml_backend_dev_t, int64_t>, float>, ggml_tensor *> clip_limits;
@@ -2857,8 +2864,12 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;
 
-    // the merged loop control tensors
+    // the merged loop control tensors and message queries
     ggml_context_ptr ctx_ctrl_merged;
+
+    // the message queries of all core layers as one tensor, [n_embd, LOOP_CTRL_COUNT*(core_end - core_start)], for single-token
+    // batches (post_load_data), nullptr if not merged: it spans the loaded weights and owns no memory
+    ggml_tensor * msg_query_all = nullptr;
 
     // legacy layout: the message queries of all core layers, {n_embd, 2*(core_end - core_start)} each
     ggml_tensor * legacy_res_query    = nullptr;

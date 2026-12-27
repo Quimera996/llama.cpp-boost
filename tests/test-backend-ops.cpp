@@ -4963,6 +4963,171 @@ struct test_depth_mix_fuse : public test_case {
     }
 };
 
+// the depth mix of test_depth_mix, the chain that the Inkling 2 graph has for one token. The CUDA backend fuses all of it, the norm of cur
+// included, for an even and an odd number of rows (ggml_cuda_match_depth_mix). test_depth_mix compares the outputs only, which are as good
+// from the separate kernels: here a fused kernel shows in the intermediate results, which it does not write, and its exact FP32 sums in
+// the distance of the output from one computed in double
+struct test_depth_mix_whole : public test_case {
+    const int64_t ncols;
+    const int64_t n;    // the rows of the mix, cur included
+    const int64_t nq;
+    const int64_t T;
+    const bool    tiny; // values of cur so small that the epsilon decides its norm
+
+    static constexpr float untouched = 12345.0f;
+
+    ggml_tensor * cur    = nullptr;
+    ggml_tensor * prev   = nullptr;
+    ggml_tensor * q      = nullptr;
+    ggml_tensor * normed = nullptr;
+    ggml_tensor * states = nullptr;
+    ggml_tensor * rows_t = nullptr;
+    ggml_tensor * out    = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DEPTH_MIX_WHOLE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(ncols, n, nq, T, tiny);
+    }
+
+    test_depth_mix_whole(int64_t ncols = 2304, int64_t n = 3, int64_t nq = 1, int64_t T = 1, bool tiny = false)
+        : ncols(ncols), n(n), nq(nq), T(T), tiny(tiny) {}
+
+    // GGML_CUDA_DEPTH_MIX_MAX_ROWS, without cur
+    bool fusable() const { return n - 1 <= 16; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, 1, T);
+        prev = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, n - 1, T);
+        q    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nq);
+
+        normed = ggml_rms_norm(ctx, cur, 1e-6f);
+        states = ggml_concat(ctx, prev, normed, 1);
+        rows_t = ggml_cont(ctx, ggml_transpose(ctx, states));
+
+        ggml_tensor * queries = T == 1 ? q : ggml_repeat(ctx, q, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, nq, T));
+        ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) ncols), 0.0f);
+        out = ggml_mul_mat(ctx, scores, rows_t); // [nq, ncols, T]
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -3.0f, 3.0f);
+        }
+        if (tiny) {
+            // a mean square of 3e-11 for cur, against an epsilon of 1e-6
+            init_tensor_uniform(cur,  -1e-5f, 1e-5f);
+            init_tensor_uniform(prev, -3e-3f, 3e-3f);
+        }
+    }
+
+    static std::vector<float> values(const ggml_tensor * t) {
+        std::vector<float> res(ggml_nelements(t));
+        ggml_backend_tensor_get(t, res.data(), 0, ggml_nbytes(t));
+        return res;
+    }
+
+    static bool is_untouched(const ggml_tensor * t) {
+        const std::vector<float> data = values(t);
+        return std::all_of(data.begin(), data.end(), [](float x) { return x == untouched; });
+    }
+
+    // the output in double
+    std::vector<double> reference() const {
+        const std::vector<float> v_cur = values(cur), v_prev = values(prev), v_q = values(q);
+        std::vector<double> res(nq*ncols*T);
+        for (int64_t t = 0; t < T; ++t) {
+            std::vector<double> x(v_cur.begin() + t*ncols, v_cur.begin() + (t + 1)*ncols);
+            double sqr = 0.0;
+            for (double v : x) {
+                sqr += v*v;
+            }
+            for (double & v : x) {
+                v /= sqrt(sqr/ncols + 1e-6);
+            }
+            auto row = [&](int64_t k, int64_t e) -> double { return k < n - 1 ? v_prev[(t*(n - 1) + k)*ncols + e] : x[e]; };
+            for (int64_t j = 0; j < nq; ++j) {
+                std::vector<double> p(n, 0.0);
+                for (int64_t k = 0; k < n; ++k) {
+                    for (int64_t e = 0; e < ncols; ++e) {
+                        p[k] += row(k, e)*v_q[j*ncols + e];
+                    }
+                    p[k] /= sqrt((double) ncols);
+                }
+                const double p_max = *std::max_element(p.begin(), p.end());
+                double sum = 0.0;
+                for (double & v : p) {
+                    v = exp(v - p_max);
+                    sum += v;
+                }
+                for (int64_t e = 0; e < ncols; ++e) {
+                    double y = 0.0;
+                    for (int64_t k = 0; k < n; ++k) {
+                        y += row(k, e)*p[k]/sum;
+                    }
+                    res[(t*ncols + e)*nq + j] = y;
+                }
+            }
+        }
+        return res;
+    }
+
+    bool check_backend(ggml_backend_t backend) override {
+        const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        if (reg != "CUDA") {
+            return true;
+        }
+        bool enabled = true;
+        for (const char * name : { "GGML_CUDA_DISABLE_INKLING2_MIX_FUSION", "GGML_CUDA_DISABLE_FUSION" }) {
+            const char * env = getenv(name);
+            enabled = enabled && (env == nullptr || atoi(env) == 0);
+        }
+        if (!enabled) {
+            return true;
+        }
+
+        ggml_tensor * const intermediate[] = { normed, states, rows_t };
+        for (ggml_tensor * t : intermediate) {
+            const std::vector<float> data(ggml_nelements(t), untouched);
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            printf("[DEPTH_MIX_WHOLE] the graph failed ");
+            return false;
+        }
+        const bool fused = std::all_of(std::begin(intermediate), std::end(intermediate), is_untouched);
+        if (fused != fusable()) {
+            printf("[DEPTH_MIX_WHOLE] %sfused as a whole ", fused ? "" : "not ");
+            return false;
+        }
+        if (!fused) {
+            return true; // cuBLAS with TF32 for some of the products
+        }
+        const std::vector<float>  res = values(out);
+        const std::vector<double> ref = reference();
+        double err = 0.0;
+        double sqr = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            err += (res[i] - ref[i])*(res[i] - ref[i]);
+            sqr += ref[i]*ref[i];
+        }
+        // factors rounded to the 11 bits of TF32 give about 1e-7
+        if (!(err <= 1e-11*sqr)) {
+            printf("[DEPTH_MIX_WHOLE] NMSE %.2e against a sum in double ", err/sqr);
+            return false;
+        }
+        return true;
+    }
+};
+
 struct test_unary_scale_fusion : public test_case {
     const ggml_unary_op op;
     const ggml_type type;
@@ -13943,6 +14108,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix_fuse(2304, 14, 1, 512, false));
     test_cases.emplace_back(new test_depth_mix_fuse(2304, 14, 3, 512, false));
     test_cases.emplace_back(new test_depth_mix_fuse(2304, 13, 3, 77, true));
+    // the whole chain in one kernel, up to its 17 rows
+    for (int64_t T : { 1, 3 }) {
+        for (int64_t nq : { 1, 3 }) {
+            for (int64_t n : { 2, 3, 4, 5, 16, 17, 18 }) {
+                test_cases.emplace_back(new test_depth_mix_whole(2304, n, nq, T));
+            }
+            for (int64_t n : { 2, 3 }) {
+                test_cases.emplace_back(new test_depth_mix_whole(2304, n, nq, T, true));
+            }
+        }
+    }
     // earlier rows as a view at an odd float offset with an odd row stride: no float2 loads from it
     test_cases.emplace_back(new test_depth_mix_fuse(2304, 8, 1, 1, false, false, 1));
     test_cases.emplace_back(new test_depth_mix_fuse(1002, 9, 3, 77, false, true, 1));

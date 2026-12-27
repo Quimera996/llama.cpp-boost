@@ -107,15 +107,15 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
         legacy_kv_res_query = create_tensor(tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"), {n_embd, 2*n_core}, TENSOR_NO_SCALE);
     }
 
+    // tensors are allocated in the order they are created, so that post_load_data can merge them in place: the message queries of all
+    // core layers, then in each layer the down weights of q, k, v and ffn and the forget and gain weights of each
     loop_layers.resize(n_core);
+    // the q, k, v and ffn message queries, built in the graph for the legacy layout
+    for (uint32_t il = core_start; il < core_end && !legacy; ++il) {
+        loop_layers[il - core_start].msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
+    }
     for (uint32_t il = core_start; il < core_end; ++il) {
         auto & l = loop_layers[il - core_start];
-        // the q, k, v and ffn message queries, built in the graph for the legacy layout
-        if (!legacy) {
-            l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
-        }
-        // tensors are allocated in the order they are created: the down weights of q, k, v and ffn, then the forget and gain
-        // weights of each, so that post_load_data can merge them in place
         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
             l.ctrl_down[c]   = create_tensor(tn(legacy ? legacy_down[c]   : down[c],   "weight", il), {2*n_embd, rank}, 0);
         }
@@ -139,19 +139,18 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 // the loaded weights are not moved or copied: load_arch_tensors creates them in stack order, and where they ended up
 // adjacent in one buffer a merged tensor is laid over them. Anything else keeps its separate matmuls.
 // LLAMA_MERGED_CTRL_DISABLE=1 at load: none are merged
+//
+// The message queries of all core layers are merged in the same way: every layer of a pass mixes the same rows, those of the pass
+// before it, so for one token the messages of a pass are one mix with the queries of all layers. Not in host memory: that mix has more
+// columns than the op offload of the scheduler needs to move a product to the GPU (32), which would split the graph of every token.
+// LLAMA_MERGED_LOOP_MSG_DISABLE=1 at load: every layer mixes its own messages
 void llama_model_inkling2_loop::post_load_data() {
     llama_model_inkling2::post_load_data();
 
     const int n_ctrl = (int) loop_layers.size()*LOOP_CTRL_COUNT;
 
-    const char * disable = getenv("LLAMA_MERGED_CTRL_DISABLE");
-    if (disable && atoi(disable) != 0) {
-        LLAMA_LOG_INFO("%s: merged 0 loop controls, kept %d separate (LLAMA_MERGED_CTRL_DISABLE)\n", __func__, n_ctrl);
-        return;
-    }
-
     ggml_init_params ctx_params = {
-        /*.mem_size   =*/ 3*loop_layers.size()*ggml_tensor_overhead(),
+        /*.mem_size   =*/ (3*loop_layers.size() + 1)*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -177,6 +176,28 @@ void llama_model_inkling2_loop::post_load_data() {
     auto merge = [&](const ggml_tensor * first, int64_t n_rows, int64_t n_batch, const char * name, uint32_t il) {
         return merge_weights(ctx_ctrl_merged.get(), first, n_rows, n_batch, name, il);
     };
+
+    const char * disable_msg = getenv("LLAMA_MERGED_LOOP_MSG_DISABLE");
+    std::vector<ggml_tensor *> msg_queries;
+    for (const auto & l : loop_layers) {
+        msg_queries.push_back(l.msg_query);
+    }
+    if (disable_msg && atoi(disable_msg) != 0) {
+        LLAMA_LOG_INFO("%s: loop messages once per layer visit (LLAMA_MERGED_LOOP_MSG_DISABLE)\n", __func__);
+    } else if (!legacy && mergeable(msg_queries) && ggml_backend_buffer_is_host(msg_queries[0]->buffer) && !env_as_cuda()) {
+        LLAMA_LOG_INFO("%s: loop messages once per layer visit (their queries are in host memory)\n", __func__);
+    } else if (!legacy && mergeable(msg_queries)) {
+        msg_query_all = merge(msg_queries[0], (int64_t) msg_queries.size()*LOOP_CTRL_COUNT, 1, "loop_msg_query", core_start);
+        LLAMA_LOG_INFO("%s: loop messages once per pass for one token, %d layers\n", __func__, (int) msg_queries.size());
+    } else {
+        LLAMA_LOG_INFO("%s: loop messages once per layer visit (their queries are not adjacent F32 weights)\n", __func__);
+    }
+
+    const char * disable = getenv("LLAMA_MERGED_CTRL_DISABLE");
+    if (disable && atoi(disable) != 0) {
+        LLAMA_LOG_INFO("%s: merged 0 loop controls, kept %d separate (LLAMA_MERGED_CTRL_DISABLE)\n", __func__, n_ctrl);
+        return;
+    }
 
     int n_merged = 0;
     for (uint32_t il = core_start; il < core_end; ++il) {
@@ -237,11 +258,18 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
         ggml_tensor * bank_out = nullptr;
+        // one token: the messages of all layers of this pass, [n_embd, LOOP_CTRL_COUNT*(end - start)]
+        ggml_tensor * messages_all = nullptr;
         if (pass > 0) {
             bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
             bank_out = cur;
             cur = prelude;
             blocks = prelude_blocks;
+            if (n_tokens == 1 && m.msg_query_all) {
+                messages_all = mix_queries(bank, bank_out, m.msg_query_all, model.dev_layer(start));
+                // before the first layer, so that they do not come between the nodes of a chain that a backend fuses
+                ggml_build_forward_expand(gf, messages_all);
+            }
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
@@ -251,7 +279,16 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query ? loop.msg_query : legacy_query(ip - start)), &loop);
+            // the messages as rows, [n_embd, LOOP_CTRL_COUNT, n_tokens]
+            ggml_tensor * messages = nullptr;
+            if (messages_all) {
+                messages = ggml_view_3d(ctx0, messages_all, n_embd, LOOP_CTRL_COUNT, 1, messages_all->nb[1], LOOP_CTRL_COUNT*messages_all->nb[1],
+                        (ip - start)*LOOP_CTRL_COUNT*messages_all->nb[1]);
+            } else {
+                messages = mix(bank, bank_out, loop.msg_query ? loop.msg_query : legacy_query(ip - start), -1, /*share_rows =*/ true);
+                messages = ggml_cont(ctx0, ggml_transpose(ctx0, messages));
+            }
+            cur = build_layer(il, ip, cur, blocks, messages, &loop);
         }
     }
 

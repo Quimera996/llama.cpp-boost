@@ -117,3 +117,13 @@ With a q4_0 cache the CUDA backend normalizes, clips and rotates Q, K and V of o
 ## A saved slot restored at load
 
 `--slot-restore FILE` loads a saved slot into slot 0 each time the model is loaded. It needs `--slot-save-path`, the folder of the file, and is off by default. See `tools/server/README.md`.
+
+## Depth mixes
+
+For one token the messages of all looped layers are one mix per pass, and on CUDA the other depth mixes share one stack of block outputs and run in one kernel each.
+
+| Variable | Effect |
+|---|---|
+| `LLAMA_MERGED_LOOP_MSG_DISABLE=1` | messages for every layer visit |
+| `LLAMA_DEPTH_MIX_REUSE_DISABLE=1` | the mixes of one token as those of a larger batch. Read at each graph build |
+| `GGML_CUDA_DISABLE_INKLING2_MIX_FUSION=1` | separate kernels, but the same graph |
