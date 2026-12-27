@@ -1371,29 +1371,30 @@ static void mul_mat_vec_q_moe_launch(
 // every row is the same bit for bit, without idle warps, shared memory and the barrier.
 // Gate, up and SwiGLU in one: up to 64 chunks (K = 2048), 32 lanes with two chunks each. A single matmul: up to 16 chunks
 // (K = 512), 16 lanes with one, and two groups of rows in a warp; the reduction over 32 lanes only added zeros from the other half.
+// A MUL_MAT of one column is the same with one expert: Q4_K up to K = 256 with 16 lanes, Q8_0 up to K = 512 with 32.
 // Same idea as ggml-org/llama.cpp #34747 (MIT, one warp per row) and mul_mat_vec_q_ink1w of TernaryNet's llama.cpp fork (MIT,
 // several rows per warp and the order of the sums).
-// Grid: (nrows_x / mmvq_moe_small_k_rows_per_block(swiglu), nchannels_dst), whole blocks only.
+// Grid: (nrows_x / mmvq_moe_small_k_rows_per_block(two_chunks), nchannels_dst), whole blocks only.
 #define MMVQ_MOE_SMALL_K_NWARPS 4
 #define MMVQ_MOE_SMALL_K_ROWS   4 // per group of lanes
 
-static constexpr __host__ __device__ int mmvq_moe_small_k_lanes(const bool swiglu) {
-    return swiglu ? 32 : 16;
+static constexpr __host__ __device__ int mmvq_moe_small_k_lanes(const bool two_chunks) {
+    return two_chunks ? 32 : 16;
 }
 
-static constexpr __host__ __device__ int mmvq_moe_small_k_rows_per_block(const bool swiglu) {
-    return MMVQ_MOE_SMALL_K_NWARPS*WARP_SIZE / mmvq_moe_small_k_lanes(swiglu) * MMVQ_MOE_SMALL_K_ROWS;
+static constexpr __host__ __device__ int mmvq_moe_small_k_rows_per_block(const bool two_chunks) {
+    return MMVQ_MOE_SMALL_K_NWARPS*WARP_SIZE / mmvq_moe_small_k_lanes(two_chunks) * MMVQ_MOE_SMALL_K_ROWS;
 }
 
 // the sums of MMVQ_MOE_SMALL_K_ROWS rows of x with y, for lane i in row i
-template <ggml_type type, bool swiglu>
+template <ggml_type type, bool two_chunks>
 static __device__ __forceinline__ void mmvq_moe_small_k_sum(
         const void * __restrict__ x, const block_q8_1 * __restrict__ y, const int kbx_offset, const int stride_row_x,
         const int blocks_per_row_x, const int lane, float (&sum)[MMVQ_MOE_SMALL_K_ROWS]) {
     constexpr int qk    = ggml_cuda_type_traits<type>::qk;
     constexpr int qi    = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr   = get_vdr_mmvq(type);
-    constexpr int lanes = mmvq_moe_small_k_lanes(swiglu);
+    constexpr int lanes = mmvq_moe_small_k_lanes(two_chunks);
     constexpr int rows  = MMVQ_MOE_SMALL_K_ROWS;
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -1404,7 +1405,7 @@ static __device__ __forceinline__ void mmvq_moe_small_k_sum(
     }
 
 #pragma unroll
-    for (int iter = 0; iter < (swiglu ? 2 : 1); ++iter) {
+    for (int iter = 0; iter < (two_chunks ? 2 : 1); ++iter) {
         const int chunk = iter*lanes + lane;
         const int kbx   = chunk / (qi/vdr);
         if (kbx < blocks_per_row_x) {
@@ -1425,7 +1426,8 @@ static __device__ __forceinline__ void mmvq_moe_small_k_sum(
 }
 
 // swiglu: x is the up projection, times the SiLU of the gate projection
-template <ggml_type type, bool swiglu>
+// ids: null for a MUL_MAT
+template <ggml_type type, bool two_chunks, bool swiglu>
 __launch_bounds__(MMVQ_MOE_SMALL_K_NWARPS*WARP_SIZE, 1)
 static __global__ void mul_mat_vec_q_moe_small_k(
         const void * vx_ptr, const void * vgate_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
@@ -1437,7 +1439,7 @@ static __global__ void mul_mat_vec_q_moe_small_k(
     const int32_t * GGML_CUDA_RESTRICT ids   = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst   = dst_ptr;
 
-    constexpr int lanes = mmvq_moe_small_k_lanes(swiglu);
+    constexpr int lanes = mmvq_moe_small_k_lanes(two_chunks);
     constexpr int rows  = MMVQ_MOE_SMALL_K_ROWS;
 
     const int      tid              = WARP_SIZE*threadIdx.y + threadIdx.x;
@@ -1447,7 +1449,7 @@ static __global__ void mul_mat_vec_q_moe_small_k(
     const uint32_t channel_dst      = blockIdx.y;
 
     ggml_cuda_pdl_sync();
-    const int32_t id = ids[channel_dst];
+    const int32_t id = ids ? ids[channel_dst] : 0;
     dst += channel_dst*stride_channel_dst + row0;
 
     if (id < 0) {
@@ -1462,11 +1464,11 @@ static __global__ void mul_mat_vec_q_moe_small_k(
     const int kbx_offset = id*stride_channel_x + row0*stride_row_x;
 
     float sum[rows];
-    mmvq_moe_small_k_sum<type, swiglu>(vx, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum);
+    mmvq_moe_small_k_sum<type, two_chunks>(vx, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum);
 
     [[maybe_unused]] float sum_gate[rows];
     if constexpr (swiglu) {
-        mmvq_moe_small_k_sum<type, swiglu>(vgate, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum_gate);
+        mmvq_moe_small_k_sum<type, two_chunks>(vgate, y, kbx_offset, stride_row_x, blocks_per_row_x, lane, sum_gate);
     }
 
 #pragma unroll
@@ -1491,13 +1493,13 @@ uint64_t ggml_cuda_moe_vec_small_k_launches() {
     return mmvq_moe_small_k_launches;
 }
 
-template <ggml_type type, bool swiglu>
+template <ggml_type type, bool two_chunks, bool swiglu>
 static bool mul_mat_vec_q_moe_small_k_launch(
         const void * vx, const void * vgate, const void * vy, const int32_t * ids, float * dst,
         const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const int nchannels_dst, cudaStream_t stream) {
-    constexpr int rows_per_block = mmvq_moe_small_k_rows_per_block(swiglu);
+    constexpr int rows_per_block = mmvq_moe_small_k_rows_per_block(two_chunks);
     if (nrows_x % rows_per_block != 0) {
         return false;
     }
@@ -1506,7 +1508,7 @@ static bool mul_mat_vec_q_moe_small_k_launch(
     const dim3 block_nums(nrows_x / rows_per_block, nchannels_dst);
     const dim3 block_dims(WARP_SIZE, MMVQ_MOE_SMALL_K_NWARPS);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_small_k<type, swiglu>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_small_k<type, two_chunks, swiglu>, launch_params,
         vx, vgate, vy, ids, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst);
     return true;
 }
@@ -1538,7 +1540,7 @@ static bool mul_mat_vec_q_moe_small_k_try(
         }
 
         const auto launch = [&](auto swiglu_tag) {
-            return mul_mat_vec_q_moe_small_k_launch<type, decltype(swiglu_tag)::value>(
+            return mul_mat_vec_q_moe_small_k_launch<type, decltype(swiglu_tag)::value, decltype(swiglu_tag)::value>(
                 vx, fusion.gate, vy, ids, (float *) dst, ncols_x, nrows_x, nchannels_y, stride_row_x,
                 stride_channel_x, stride_channel_y, stride_channel_dst, nchannels_dst, stream);
         };
@@ -1553,6 +1555,27 @@ static bool mul_mat_vec_q_moe_small_k_try(
     } else {
         GGML_UNUSED_VARS(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, nchannels_y, stride_row_x, stride_channel_x,
             stride_channel_y, stride_channel_dst, nchannels_dst, cc, stream);
+        return false;
+    }
+}
+
+// The same for a MUL_MAT of one column without fusion: Q4_K with K = 256 (the gate of the hyper-connection mixers of Qwen4) and
+// Q8_0 with K up to 512 (its shared expert). GGML_CUDA_DISABLE_MM_VEC_SMALL_K keeps mul_mat_vec_q.
+template <ggml_type type>
+static bool mul_mat_vec_q_mm_small_k_try(
+        const void * vx, const void * vy, void * dst, const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const int cc, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0) {
+        static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MM_VEC_SMALL_K");
+        // a chunk is 16 weights of Q4_K, 16 chunks at K = 256, but only 8 of Q8_0, 64 chunks at K = 512
+        constexpr bool two_chunks = type == GGML_TYPE_Q8_0;
+        if (disabled || cc != GGML_CUDA_CC_ADA_LOVELACE || type_dst != GGML_TYPE_F32 || ncols_x > (two_chunks ? 512u : 256u)) {
+            return false;
+        }
+        return mul_mat_vec_q_moe_small_k_launch<type, two_chunks, false>(
+            vx, nullptr, vy, nullptr, (float *) dst, ncols_x, nrows_x, make_uint3(0, 0, 0), stride_row_x, 0, 0, 0, 1, stream);
+    } else {
+        GGML_UNUSED_VARS(vx, vy, dst, type_dst, ncols_x, nrows_x, stride_row_x, cc, stream);
         return false;
     }
 }
@@ -1671,6 +1694,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
     }
 
     const bool has_fusion = mmvq_has_fusion(fusion);
+    if (!has_ids && !has_fusion && ncols_dst == 1 && nchannels_dst == 1 && nsamples_dst == 1 && table_id == MMVQ_PARAMETERS_GENERIC &&
+            mul_mat_vec_q_mm_small_k_try<type>(vx, vy, dst, type_dst, ncols_x, nrows_x, stride_row_x, cc, stream)) {
+        return;
+    }
+
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
 
     // Avoid compiling a second GB10 kernel for types whose block width does not change.

@@ -741,7 +741,7 @@ struct test_mul_mat_id_layout : public test_case {
     }
 
     // the condition in mul_mat_vec_q_moe_small_k_try for compute capability 8.9
-    bool expect_one_warp() const {
+    virtual bool expect_one_warp() const {
         // without fusion gate and up are two matmuls like down
         const bool fused = swiglu && !env_flag("GGML_CUDA_DISABLE_FUSION");
         return !env_flag("GGML_CUDA_DISABLE_MOE_VEC_SMALL_K") &&
@@ -855,6 +855,44 @@ struct test_mul_mat_id_layout : public test_case {
         if (launches_fn) {
             n_launches = launches_fn(dev, &cc);
         }
+    }
+};
+
+// MUL_MAT of one column with a small K minus the same in two parts whose row counts the one-warp layout does not take
+// (mul_mat_vec_q_mm_small_k_try). The parts have their own input tensor, so that the CUDA backend does not group all three.
+struct test_mul_mat_layout : public test_mul_mat_id_layout {
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_LAYOUT";
+    }
+
+    bool expect_one_warp() const override {
+        return !env_flag("GGML_CUDA_DISABLE_MM_VEC_SMALL_K") &&
+            ((type_a == GGML_TYPE_Q4_K && k == 256 && m % 32 == 0) || (type_a == GGML_TYPE_Q8_0 && k <= 512 && m % 16 == 0));
+    }
+
+    test_mul_mat_layout(ggml_type type_a, int64_t m, int64_t k) : test_mul_mat_id_layout(type_a, false, 1, 1, m, k) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(type_a, m, k);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t m1 = m - 20;
+
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * res = ggml_mul_mat(ctx, a, ggml_view_1d(ctx, x, k, 0));
+        ggml_tensor * ref = ggml_concat(ctx,
+                ggml_mul_mat(ctx, ggml_view_2d(ctx, a, k, m1,     a->nb[1], 0),           x),
+                ggml_mul_mat(ctx, ggml_view_2d(ctx, a, k, m - m1, a->nb[1], m1*a->nb[1]), x), 0);
+
+        ggml_tensor * out = ggml_sub(ctx, res, ref);
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -2002,6 +2040,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // The gate of the hyper-connection mixers (Q4_K) and the shared expert (Q8_0) of Qwen4 35B-A3B at one token
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (int64_t m : {40, 48, 64, 2048, 8192}) {
+            for (int64_t k : {256, 512, 768}) {
+                test_cases.emplace_back(new test_mul_mat_layout(type, m, k));
+            }
+        }
+    }
+
     // Experts of Qwen4 35B-A3B at one token (down, the fused gate and up are in fusion.cpp)
     for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 2048, 1, 512));
@@ -2385,6 +2432,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // small matmuls of Qwen4 35B-A3B at one token: the gate of the hyper-connection mixers and the shared expert
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 1, 512, {1, 1}, {1, 1}));
+
     // experts of Qwen4 35B-A3B at one token: gate and up with their SwiGLU, then down
     for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
         test_cases.emplace_back(new test_mul_mat_id_layers(type, true, 512, 8, 512, 2048));
