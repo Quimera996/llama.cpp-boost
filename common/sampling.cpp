@@ -11,6 +11,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -109,6 +110,87 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+bool common_top_k_select(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & res) {
+    if (k <= 0 || k >= n_vocab) {
+        return false;
+    }
+
+    // the k + 1 largest logits so far, in descending order: the last one tells whether the k-th is tied
+    res.assign(k + 1, llama_token_data{LLAMA_TOKEN_NULL, -INFINITY, 0.0f});
+
+    constexpr int32_t n_block = 16;
+
+    for (int32_t i0 = 0; i0 < n_vocab; i0 += n_block) {
+        const float * block = logits + i0;
+
+        // almost all blocks end here, the constant length lets the compiler use vector instructions
+        if (i0 + n_block <= n_vocab) {
+            const float min = res[k].logit;
+            int any = 0;
+            for (int32_t j = 0; j < n_block; ++j) {
+                any |= !(block[j] <= min); // true for NaN
+            }
+            if (!any) {
+                continue;
+            }
+        }
+
+        for (int32_t i = i0; i < std::min(i0 + n_block, n_vocab); ++i) {
+            const float logit = logits[i];
+            if (std::isnan(logit)) {
+                return false;
+            }
+            if (logit <= res[k].logit) {
+                continue;
+            }
+            int32_t j = k;
+            for (; j > 0 && res[j - 1].logit < logit; --j) {
+                res[j] = res[j - 1];
+            }
+            res[j] = llama_token_data{i, logit, 0.0f};
+        }
+    }
+
+    // the order of equal logits, and which of them is dropped, is up to the sort of the top-k sampler
+    for (int32_t j = 0; j < k; ++j) {
+        if (res[j].logit == res[j + 1].logit) {
+            return false;
+        }
+    }
+
+    res.resize(k);
+
+    return true;
+}
+
+// The k of the top-k sampler if it is the first one that changes the candidates, else 0.
+static int32_t top_k_preselect(const common_params_sampling & params, const std::vector<llama_sampler *> & samplers) {
+    const char * env = getenv("LLAMA_TOP_K_PRESELECT_DISABLE");
+    if (env != nullptr && atoi(env) != 0) {
+        LOG_DBG("%s: the sampler chain gets all candidates (LLAMA_TOP_K_PRESELECT_DISABLE)\n", __func__);
+        return 0;
+    }
+
+    // requests for probabilities keep the full list, a large k gains nothing
+    if (params.n_probs > 0 || params.top_k > 128) {
+        LOG_DBG("%s: the sampler chain gets all candidates: n_probs = %d, top_k = %d\n", __func__, params.n_probs, params.top_k);
+        return 0;
+    }
+
+    for (const auto * smpl : samplers) {
+        const char * name = llama_sampler_name(smpl);
+        if (strcmp(name, "top-k") == 0) {
+            return params.top_k;
+        }
+        if (name[0] != '?') { // ?name: disabled
+            LOG_DBG("%s: the sampler chain gets all candidates: %s comes before top-k\n", __func__, name);
+            return 0;
+        }
+    }
+
+    return 0;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -125,13 +207,18 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    int32_t top_k_first; // see top_k_preselect()
+
+    int64_t n_preselected = 0;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // preselect: only the candidates that the top-k sampler keeps, when they are the same for sure
+    void set_logits(struct llama_context * ctx, int idx, bool preselect = false) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -156,6 +243,12 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            if (preselect && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+                    common_top_k_select(logits, n_vocab, top_k_first, cur)) {
+                n_preselected++;
+                cur_p = { cur.data(), cur.size(), -1, true };
+                return;
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -449,6 +542,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .top_k_first = */ top_k_preselect(params, samplers),
     };
 
     return result;
@@ -533,6 +627,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .top_k_first = */ gsmpl->top_k_first,
     };
 }
 
@@ -554,6 +649,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->top_k_first = src->top_k_first;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -624,7 +720,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // the reasoning budget (while it forces its end) and the grammar need all the candidates
+    const bool preselect = gsmpl->top_k_first > 0 && !(grammar_first && grammar_should_apply(gsmpl)) &&
+        common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING;
+
+    gsmpl->set_logits(ctx, idx, preselect);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -854,6 +954,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+}
+
+int64_t common_sampler_n_preselected(const struct common_sampler * gsmpl) {
+    return gsmpl->n_preselected;
 }
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {

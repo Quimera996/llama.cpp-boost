@@ -356,6 +356,12 @@ These environment variables turn off kernels and fusions, e.g. to compare speed 
 | `LLAMA_QSA_POOL_TABLES_DISABLE` | computing the pool tables of the sparse attention of Qwen4 in the graph, and with it the next one, on all backends |
 | `LLAMA_QSA_POOL_VIEW_DISABLE` | reading the pooled keys of the sparse attention of Qwen4 in the chat memory instead of an F32 copy, on all backends. Without the copy the compute buffer is smaller: with 450k cells about 880 MiB for `-ub 2048`, with `-ub 1024` it stays the same. The MoE cache borrows from that buffer, so give what is saved to `--moe-cache-mib` |
 
+The same style of switch exists for steps on the host:
+
+| Variable | Turns off |
+|---|---|
+| `LLAMA_TOP_K_PRESELECT_DISABLE` | selecting the top-k candidates from the raw scores before the sampler chain. It is only used when the top-k sampler is the first active one, k is at most 128 and the result cannot differ: with equal scores at the border, penalties, logit bias, a forced end of thinking, a word that the grammar rejects, or `n_probs`, the chain gets the full list |
+
 ### Peer Access
 
 The environment variable `GGML_CUDA_P2P` can be set to enable peer-to-peer access between multiple GPUs, allowing them to transfer data directly rather than to go through system memory.

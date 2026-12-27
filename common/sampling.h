@@ -103,6 +103,13 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);
 
+// the k largest logits in descending order, as the top-k sampler leaves them
+// false if equal logits leave the result open, or if there is a NaN; res is undefined then
+bool common_top_k_select(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & res);
+
+// how many tokens were sampled from candidates selected before the sampler chain
+int64_t common_sampler_n_preselected(const struct common_sampler * gsmpl);
+
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
 

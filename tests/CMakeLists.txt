@@ -283,6 +283,11 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# the same small model, the test writes its own logits
+llama_build_and_test(test-sampling-preselect.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-sampling-preselect PROPERTIES FIXTURES_REQUIRED speculative-model)
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context
