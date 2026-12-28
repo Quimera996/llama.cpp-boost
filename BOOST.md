@@ -33,12 +33,13 @@ build/bin/llama-gguf-split --merge models/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00
 
 ```bash
 build/bin/llama-server -m models/qwen4.gguf --jinja -np 1 -c 450560 -ngl 99 -fa on --fit off \
-  -ctk q4_0 -ctv q4_0 -b 2048 -ub 2048 -t 1 -tb 6 --cache-ram 0 \
+  -ctk q4_0 -ctv q4_0 -b 2048 -ub 2048 -t 1 -tb 6 --cache-ram 0 --ctx-checkpoints 8 \
   -ncmoe 32 --moe-cache-mib 2380 -lm none --lazy-mode on -ot per_layer_token_embd=CPU \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
 ```
 
 - The card runs out of memory: lower `--moe-cache-mib` first, then `-c`.
+- **Keep `--ctx-checkpoints 8` with 16 GB of RAM.** The server saves its state after each step so that it can go back. For Qwen4 with this context one checkpoint is 63 MiB, and llama.cpp keeps up to 32 of them: 2 GB. In long sessions with a coding agent that filled our RAM twice. With 8 the memory stayed flat. The price: after a change far back in the chat the server may have to read more of it again.
 - Less RAM locked: `-lm mmap -ncmoe 40 --moe-cache-mib 5050 -ub 1024`. An earlier state of this branch wrote 130 tokens per second in a short chat, 120 at 35k and 113 at 100k with it.
 - `-ctk q8_0 -ctv q8_0 -ncmoe 40 --moe-cache-mib 1500` keeps the chat memory more exact. It locks about 9 GB and wrote 120 tokens per second in a short chat, 119 at 35k and 88 at 430k.
 - `--reasoning-min 32`: the model has to think for at least 32 tokens. Use it if the model repeats the same failed tool call.
