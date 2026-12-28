@@ -43,7 +43,7 @@ build/bin/llama-server -m models/Inkling-2-Mini-UD-Q2_K_XL.gguf --jinja -np 1 -c
 
 For about 500k tokens, six of the 24 layers can keep their experts in RAM: `-c 499712 -ub 512 --cache-ram 0 -lm none -ot 'blk\.(18|19|20|21|22|23)\.ffn_.*_exps=CPU'`. **`-lm none` locks these experts in RAM**, so look at `free -m` before and after. This wrote about 68 tokens per second at 46k tokens on our PC.
 
-What to expect on our PC: 107 tokens per second in a short chat, 90 at 46k tokens, 78 at 100k, 63 at 200k. Our card is overclocked. An earlier state of this branch wrote 92 instead of 102 tokens per second in a short chat without the overclock.
+What to expect on our PC: 103 to 108 tokens per second in a short chat, 89 at 46k tokens, 78 at 100k, 64 at 200k. The original wrote 87 to 88, 73, 61 and 46 on the same system. It reads long chats a little faster: 764 instead of 741 tokens per second between 100k and 200k. Our card is overclocked. An earlier state of this branch wrote 92 instead of 102 tokens per second in a short chat without the overclock.
 
 ## Switches
 
