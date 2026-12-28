@@ -12,7 +12,7 @@ This is a fork with one branch per model. Each branch starts from the llama.cpp 
 
 ## Results
 
-Writing speed in tokens per second, before and after, with one user. The Qwen4 numbers are single runs of 200 to 300 written tokens, Bonsai is the mean of 8 tasks per length (its reading speed is a single run), Inkling is 2 to 3 runs. Runs differ by 1 to 3 tokens per second.
+Writing speed in tokens per second, before and after, with one user. The Qwen4 numbers are single runs of 200 to 300 written tokens, Bonsai is the mean of 8 tasks per length (its reading speed is a single run), Inkling is a single run per length. Runs differ by 1 to 3 tokens per second.
 
 ### Qwen4 35B-A3B, 450k context
 
@@ -40,14 +40,18 @@ Unsloth UD-IQ2_XXS, K/V cache q4_0.
 
 Both servers on the same Linux system with the same settings: PTQ1_0 with its MTP draft head, 2 drafts, K/V cache q4_0. Part of the gain needs a model file with a small draft head, which a script in the branch makes from the original file.
 
-### Inkling 2 Mini, 300k context
+### Inkling 2 Mini, 295k context
 
 | Tokens in the chat | Original | This fork |
 |---:|---:|---:|
-| short | 86 | **106** |
-| 46k | 71 | **90** |
+| 1k | 87-88 | **103-105** |
+| 46k | 73 | **89** |
+| 100k | 61 | **78** |
+| 200k | 46 | **64** |
+| Reading, first 46k | **1,562** | 1,491 |
+| Reading, from 100k to 200k | **764** | 741 |
 
-Unsloth UD-Q2_K_XL, K/V cache q4_0, both on Windows 11: Unsloth's release against our build. On Linux this fork wrote 107 to 108 and 90 tokens per second. We did not measure the original there.
+Both built on the same Linux system with the same flags from Unsloth's source and from this branch, single runs of 200 written tokens, Unsloth UD-Q2_K_XL, K/V cache q4_0. The original ran with `LLAMA_INKLING_DENSE_NMAX=1`, otherwise it can run out of card memory in long chats. **Reading is a little slower in this fork:** a new chat of 200k tokens takes about 7 seconds longer. At that length the faster writing makes up for it after about 1,100 tokens.
 
 ## Will it help on my card?
 
